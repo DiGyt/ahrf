@@ -53,12 +53,13 @@ body.guest .ho,body.host .go{display:none}
     <p style="margin:.4em 0"><small style="white-space:normal">Windows: Share → Entire screen → tick “Share system audio”. Any computer: route Spotify into a virtual audio cable (BlackHole on Mac, VB-Cable on Windows) and pick it as the device. A single browser tab may give silence.</small></p>
     <div class="row"><button data-a="share">Share screen or tab</button></div>
     <div class="row" style="margin-top:8px"><select id="dev" style="flex:1;width:auto"></select><button class="g" data-a="devs">Find devices</button><button data-a="dev">Use device</button></div>
-    <p id="shst" style="margin:.5em 0 0"></p></div>
+    <p id="shst" style="margin:.5em 0 0"></p>
+    <button id="ptt" class="g" style="margin-top:10px;width:100%;padding:16px;touch-action:none;user-select:none">Enable talk button</button></div>
 
   <div class="card"><div id="now"></div>
     <div class="row"><button id="skip" data-a="skip">Skip</button>
       <span class="ho row"><button class="g" data-a="pp">Play / pause</button><button class="g" data-a="start">Play next in queue</button></span></div>
-    <div class="go" style="margin-top:10px"><audio id="au" controls autoplay playsinline></audio><small id="gst" style="margin-top:6px">Waiting for the host to share audio…</small><button class="g" data-a="reaudio" style="margin-top:6px">Reconnect audio</button></div></div>
+    <div class="go" style="margin-top:10px"><audio id="au" controls autoplay playsinline></audio><audio id="mic" autoplay playsinline hidden></audio><small id="gst" style="margin-top:6px">Waiting for the host to share audio…</small><button class="g" data-a="reaudio" style="margin-top:6px">Reconnect audio</button></div></div>
 
   <h2>Queue</h2><div class="card" id="queue"></div>
   <h2>Add songs</h2>
@@ -158,11 +159,12 @@ async function call(id){
   pcs[id]?.close();
   const pc=pcs[id]=new RTCPeerConnection(ICE);
   stream.getAudioTracks().forEach(t=>{t.contentHint='music';pc.addTrack(t,stream)});
+  if(micT)pc.addTrack(micT,micS);
   pc.onicecandidate=e=>e.candidate&&conns[id]?.send({t:'ice',c:e.candidate.toJSON()});
   pc.onconnectionstatechange=()=>{ast[id]=pc.connectionState;draw()};
   const o=await pc.createOffer();
   await pc.setLocalDescription({type:'offer',sdp:o.sdp.replace('useinbandfec=1','useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate=160000')});
-  conns[id]?.send({t:'offer',sdp:pc.localDescription.sdp});
+  conns[id]?.send({t:'offer',sdp:pc.localDescription.sdp,mic:micS?.id});
 }
 async function share(src){
   const raw={echoCancellation:false,noiseSuppression:false,autoGainControl:false};
@@ -171,15 +173,23 @@ async function share(src){
   try{d=src=='dev'?await navigator.mediaDevices.getUserMedia({audio:{...raw,channelCount:2,deviceId:{exact:$('#dev').value}}})
     :await navigator.mediaDevices.getDisplayMedia({video:true,audio:{...raw,systemAudio:'include'}})}
   catch(e){return say('Could not start sharing: '+e.message)}
-  if(!d.getAudioTracks().length){d.getTracks().forEach(t=>t.stop());return say('No audio came with that. Tick “Share system audio” or “Also share tab audio”, or use an audio device instead.')}
-  say('');stream=d;
+  if(!d.getAudioTracks().length){
+    const k=d.getVideoTracks()[0]?.getSettings().displaySurface;d.getTracks().forEach(t=>t.stop());
+    return say(/Firefox/.test(navigator.userAgent)?'Firefox can’t share any sound from screens or tabs. Use Chrome or Edge, or an audio device.'
+      :k=='monitor'?'The screen was shared without audio. System audio needs Chrome or Edge on Windows, or Chrome 141+ on macOS 14.2+. Tick “Share system audio” in the picker.'
+      :k=='browser'?'That tab has no audio to share. Tick “Also share tab audio”, or share the entire screen instead.'
+      :'Single windows can’t carry audio. Share the entire screen and tick “Share system audio”.')}
+  say(src=='dev'&&!LOOP.test($('#dev').selectedOptions[0].textContent)?'Heads up: this looks like a real microphone, so guests will hear the room, not the computer.':'');stream=d;
   d.getAudioTracks()[0].onended=()=>{stream=null;Object.values(pcs).forEach(p=>p.close());$('#shst').textContent='Stopped';draw()};
   meter(d);Object.keys(conns).forEach(id=>call(id));draw();
 }
+const LOOP=/blackhole|cable|stereo mix|monitor|loopback|voicemeeter|soundflower|what u hear/i;
 async function devs(){
   try{(await navigator.mediaDevices.getUserMedia({audio:true})).getTracks().forEach(t=>t.stop());
     const l=(await navigator.mediaDevices.enumerateDevices()).filter(x=>x.kind=='audioinput');
-    $('#dev').innerHTML=l.map(x=>`<option value="${esc(x.deviceId)}">${esc(x.label||'Input')}</option>`).join('')}
+    l.sort((a,b)=>LOOP.test(b.label)-LOOP.test(a.label));
+    $('#dev').innerHTML=l.map(x=>`<option value="${esc(x.deviceId)}">${LOOP.test(x.label)?'★ ':''}${esc(x.label||'Input')}</option>`).join('');
+    say(l.some(x=>LOOP.test(x.label))?'':'No computer-audio device found. Install BlackHole (Mac) or VB-Cable (Windows), or enable “Stereo Mix”. On Linux look for “Monitor of …”.')}
   catch(e){say('Could not list devices: '+e.message)}
 }
 function meter(d){
@@ -230,6 +240,7 @@ async function rtc(m){
   pc.onicecandidate=e=>e.candidate&&send({t:'ice',c:e.candidate.toJSON()});
   pc.onconnectionstatechange=()=>gs(pc.connectionState=='connected'?'Live ✓':pc.connectionState=='failed'?'Audio connection failed. Reload and rejoin.':'Connecting audio…');
   pc.ontrack=e=>{
+    if(e.streams[0]&&e.streams[0].id===m.mic){const mi=$('#mic');mi.srcObject=new MediaStream([e.track]);mi.play().catch(()=>{});return}
     try{e.receiver.jitterBufferTarget=60}catch(_){}
     const au=$('#au');au.srcObject=new MediaStream([e.track]);au.play().catch(()=>gs('Press ▶ to start the audio'));
   };
@@ -286,6 +297,25 @@ document.addEventListener('click',async e=>{
 $('#q').addEventListener('keydown',e=>{if(e.key=='Enter')doSearch()});
 for(const [k,f] of [['s-add',x=>S.set.canAdd=x.checked],['s-appr',x=>S.set.approval=x.checked],['s-max',x=>S.set.maxPer=+x.value||1],['s-skip',x=>S.set.skip=+x.value||1]])
   $('#'+k).addEventListener('change',e=>{f(e.target);push()});
+
+/* ---------- Host: push-to-talk ---------- */
+let micS=null,micT=null;const ptt=$('#ptt');
+async function micOn(){
+  try{micS=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}})}catch(e){return say('Microphone blocked: '+e.message)}
+  micT=micS.getAudioTracks()[0];micT.enabled=false;ptt.textContent='Hold to talk (or hold Space)';
+  if(stream)Object.keys(conns).forEach(id=>call(id));else say('Talk button ready. Start sharing audio so guests can hear you.');
+}
+function talk(on){
+  if(!micT)return;
+  if(on&&!stream)say('Start sharing audio first.');
+  micT.enabled=on&&!!stream;
+  ptt.style.background=micT.enabled?'#ff4d4d':'';ptt.style.color=micT.enabled?'#fff':'';
+  ptt.textContent=micT.enabled?'🎙 Talking…':'Hold to talk (or hold Space)';
+}
+ptt.addEventListener('pointerdown',e=>{e.preventDefault();if(!micT)return micOn();ptt.setPointerCapture(e.pointerId);talk(true)});
+['pointerup','pointercancel','lostpointercapture'].forEach(ev=>ptt.addEventListener(ev,()=>talk(false)));
+addEventListener('keydown',e=>{if(isHost&&micT&&e.code=='Space'&&!/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName)){e.preventDefault();if(!e.repeat)talk(true)}});
+addEventListener('keyup',e=>{if(isHost&&micT&&e.code=='Space'){e.preventDefault();talk(false)}});
 
 /* ---------- Boot ---------- */
 (async()=>{
