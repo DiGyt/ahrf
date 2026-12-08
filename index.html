@@ -13,7 +13,7 @@ section,.card{background:var(--card);border-radius:12px;padding:14px;margin:10px
 button{background:var(--ac);color:#2a1200;border:0;font:inherit;font-weight:700;padding:9px 14px;border-radius:8px;cursor:pointer}
 button.g{background:var(--in);color:var(--fg)}
 button:focus-visible,input:focus-visible{outline:3px solid #fff}
-input{background:var(--in);color:var(--fg);border:0;font:inherit;padding:9px 12px;border-radius:8px;width:100%}
+input,select{background:var(--in);color:var(--fg);border:0;font:inherit;padding:9px 12px;border-radius:8px;width:100%}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .t{display:flex;gap:10px;align-items:center;padding:6px 0}
 .t img,.now img{width:46px;height:46px;border-radius:6px;background:var(--in);flex:none}
@@ -50,13 +50,15 @@ body.guest .ho,body.host .go{display:none}
   <div class="card ho"><b>Invite link</b>
     <div class="row" style="margin-top:6px"><input id="inv" readonly style="flex:1"><button data-a="copy">Copy</button><button class="g" data-a="newroom">New room</button></div></div>
   <div class="card ho"><b style="white-space:normal">Audio for guests</b>
-    <p style="margin:.4em 0"><small style="white-space:normal">Open open.spotify.com in another tab, then share that tab with “Share tab audio” ticked. Use Chrome or Edge.</small></p>
-    <div class="row"><button data-a="share">Share Spotify tab audio</button><span id="shst"></span></div></div>
+    <p style="margin:.4em 0"><small style="white-space:normal">Windows: Share → Entire screen → tick “Share system audio”. Any computer: route Spotify into a virtual audio cable (BlackHole on Mac, VB-Cable on Windows) and pick it as the device. A single browser tab may give silence.</small></p>
+    <div class="row"><button data-a="share">Share screen or tab</button></div>
+    <div class="row" style="margin-top:8px"><select id="dev" style="flex:1;width:auto"></select><button class="g" data-a="devs">Find devices</button><button data-a="dev">Use device</button></div>
+    <p id="shst" style="margin:.5em 0 0"></p></div>
 
   <div class="card"><div id="now"></div>
     <div class="row"><button id="skip" data-a="skip">Skip</button>
       <span class="ho row"><button class="g" data-a="pp">Play / pause</button><button class="g" data-a="start">Play next in queue</button></span></div>
-    <div class="go" style="margin-top:10px"><audio id="au" controls autoplay playsinline></audio><small id="gst" style="margin-top:6px">Waiting for the host to share audio…</small></div></div>
+    <div class="go" style="margin-top:10px"><audio id="au" controls autoplay playsinline></audio><small id="gst" style="margin-top:6px">Waiting for the host to share audio…</small><button class="g" data-a="reaudio" style="margin-top:6px">Reconnect audio</button></div></div>
 
   <h2>Queue</h2><div class="card" id="queue"></div>
   <h2>Add songs</h2>
@@ -108,7 +110,7 @@ async function api(path,method='GET',body){
 /* ---------- Host: state, rules, messages ---------- */
 const S={queue:[],cur:null,playing:false,votes:[],set:V.set};
 const names={},conns={};let stream=null,sentFor=null;
-const view=()=>({t:'state',queue:S.queue,cur:S.cur,playing:S.playing,votes:S.votes.length,set:S.set});
+const view=()=>({t:'state',queue:S.queue,cur:S.cur,playing:S.playing,votes:S.votes.length,set:S.set,audio:!!stream});
 function push(){V=view();Object.values(conns).forEach(c=>c.open&&c.send(V));draw()}
 
 async function onMsg(id,m,reply){
@@ -156,19 +158,40 @@ async function call(id){
   pcs[id]?.close();
   const pc=pcs[id]=new RTCPeerConnection(ICE);
   stream.getAudioTracks().forEach(t=>{t.contentHint='music';pc.addTrack(t,stream)});
-  pc.onicecandidate=e=>e.candidate&&conns[id]?.send({t:'ice',c:e.candidate});
+  pc.onicecandidate=e=>e.candidate&&conns[id]?.send({t:'ice',c:e.candidate.toJSON()});
   pc.onconnectionstatechange=()=>{ast[id]=pc.connectionState;draw()};
   const o=await pc.createOffer();
   await pc.setLocalDescription({type:'offer',sdp:o.sdp.replace('useinbandfec=1','useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate=160000')});
   conns[id]?.send({t:'offer',sdp:pc.localDescription.sdp});
 }
-async function share(){
+async function share(src){
+  const raw={echoCancellation:false,noiseSuppression:false,autoGainControl:false};
+  if(src=='dev'&&!$('#dev').value)return say('Press “Find devices” first, then pick one.');
   let d;
-  try{d=await navigator.mediaDevices.getDisplayMedia({video:true,audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}})}catch(e){return say('Sharing was cancelled.')}
-  if(!d.getAudioTracks().length){d.getTracks().forEach(t=>t.stop());return say('No audio was shared. Pick the “Chrome Tab” option, choose the Spotify tab and tick “Also share tab audio”.')}
-  say('');stream=d;$('#shst').textContent='Sharing ✓';
-  d.getVideoTracks()[0].onended=()=>{stream=null;Object.values(pcs).forEach(p=>p.close());$('#shst').textContent='Stopped';draw()};
-  Object.keys(conns).forEach(id=>call(id));draw();
+  try{d=src=='dev'?await navigator.mediaDevices.getUserMedia({audio:{...raw,channelCount:2,deviceId:{exact:$('#dev').value}}})
+    :await navigator.mediaDevices.getDisplayMedia({video:true,audio:{...raw,systemAudio:'include'}})}
+  catch(e){return say('Could not start sharing: '+e.message)}
+  if(!d.getAudioTracks().length){d.getTracks().forEach(t=>t.stop());return say('No audio came with that. Tick “Share system audio” or “Also share tab audio”, or use an audio device instead.')}
+  say('');stream=d;
+  d.getAudioTracks()[0].onended=()=>{stream=null;Object.values(pcs).forEach(p=>p.close());$('#shst').textContent='Stopped';draw()};
+  meter(d);Object.keys(conns).forEach(id=>call(id));draw();
+}
+async function devs(){
+  try{(await navigator.mediaDevices.getUserMedia({audio:true})).getTracks().forEach(t=>t.stop());
+    const l=(await navigator.mediaDevices.enumerateDevices()).filter(x=>x.kind=='audioinput');
+    $('#dev').innerHTML=l.map(x=>`<option value="${esc(x.deviceId)}">${esc(x.label||'Input')}</option>`).join('')}
+  catch(e){say('Could not list devices: '+e.message)}
+}
+function meter(d){
+  const ac=new AudioContext(),an=ac.createAnalyser(),buf=new Uint8Array(an.fftSize);ac.resume();
+  ac.createMediaStreamSource(new MediaStream(d.getAudioTracks())).connect(an);
+  let quiet=0;
+  const iv=setInterval(()=>{
+    if(stream!==d){clearInterval(iv);ac.close();return}
+    an.getByteTimeDomainData(buf);let m=0;for(const v of buf)m=Math.max(m,Math.abs(v-128));
+    quiet=m<2?quiet+1:0;
+    $('#shst').textContent=quiet>15?'⚠ Sharing, but the source is silent. The browser gets no sound from it (Spotify may block tab capture). Try system audio or an audio device.':'Sharing ✓  '+'▮'.repeat(Math.min(12,Math.round(m/3)));
+  },300);
 }
 
 /* ---------- Host: networking ---------- */
@@ -189,7 +212,7 @@ function joinRoom(){
   $('#join').hidden=true; $('#room').hidden=false; say('Connecting…');
   peer=new Peer();
   peer.on('open',id=>{me=id;
-    conn=peer.connect('hj-'+roomId,{reliable:true});
+    conn=peer.connect('hj-'+roomId,{reliable:true,serialization:'json'});
     conn.on('open',()=>{say('');conn.send({t:'hello',name})});
     conn.on('data',m=>m.t=='offer'||m.t=='ice'?rtc(m):got(m));
     conn.on('close',()=>say('Disconnected from the host. Reload to rejoin.'));
@@ -204,7 +227,7 @@ async function rtc(m){
   if(m.t=='ice')return gpc&&addIce(gpc,m.c);
   gpc?.close();
   const pc=gpc=new RTCPeerConnection(ICE);
-  pc.onicecandidate=e=>e.candidate&&send({t:'ice',c:e.candidate});
+  pc.onicecandidate=e=>e.candidate&&send({t:'ice',c:e.candidate.toJSON()});
   pc.onconnectionstatechange=()=>gs(pc.connectionState=='connected'?'Live ✓':pc.connectionState=='failed'?'Audio connection failed. Reload and rejoin.':'Connecting audio…');
   pc.ontrack=e=>{
     try{e.receiver.jitterBufferTarget=60}catch(_){}
@@ -229,6 +252,7 @@ function draw(){
   const c=V.cur;
   $('#now').innerHTML=c?`<div class="now"><img src="${esc(c.img)}" alt=""><div class="grow"><b>${esc(c.name)}</b><small>${esc(c.artists)}</small></div></div>`:'<small>Nothing playing yet.</small>';
   $('#skip').textContent=isHost?'Skip':`Vote to skip (${V.votes}/${V.set.skip})`;
+  if(!isHost&&!gpc)$('#gst').textContent=V.audio?'The host is sharing audio. Connecting…':'Waiting for the host to share audio…';
   $('#queue').innerHTML=V.queue.map(q=>`<div class="t"><img src="${esc(q.img)}" alt=""><div class="grow"><b>${esc(q.name)}</b><small>${esc(q.artists)} · added by ${esc(q.who)}${q.ok?'':' · waiting for approval'}</small></div>`+
     (isHost&&!q.ok?`<button data-a="ok" data-id="${esc(q.id)}">Approve</button>`:'')+
     (isHost||q.by==me?`<button class="g" data-a="rm" data-id="${esc(q.id)}">Remove</button>`:'')+`</div>`).join('')||'<small>The queue is empty. Search for a song above.</small>';
@@ -250,6 +274,9 @@ document.addEventListener('click',async e=>{
   else if(a=='copy'){await navigator.clipboard.writeText($('#inv').value);b.textContent='Copied'}
   else if(a=='newroom'){LS.room=rnd(12);location.reload()}
   else if(a=='share')share();
+  else if(a=='dev')share('dev');
+  else if(a=='devs')devs();
+  else if(a=='reaudio')send({t:'hello',name:LS.gname||'Guest'});
   else if(a=='pp')await api('/me/player/'+(S.playing?'pause':'play'),'PUT');
   else if(a=='start'){const n=S.queue.find(q=>q.ok);if(n)await api('/me/player/play','PUT',{uris:[n.uri]});else say('No approved songs in the queue.')}
   else if(a=='ok'){const q=S.queue.find(q=>q.id==id);if(q){q.ok=true;push()}}
