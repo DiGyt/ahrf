@@ -56,11 +56,11 @@ body.guest .ho,body.host .go{display:none}
   <div class="card"><div id="now"></div>
     <div class="row"><button id="skip" data-a="skip">Skip</button>
       <span class="ho row"><button class="g" data-a="pp">Play / pause</button><button class="g" data-a="start">Play next in queue</button></span></div>
-    <div class="go" style="margin-top:10px"><audio id="au" controls autoplay playsinline></audio></div></div>
+    <div class="go" style="margin-top:10px"><audio id="au" controls autoplay playsinline></audio><small id="gst" style="margin-top:6px">Waiting for the host to share audio…</small></div></div>
 
+  <h2>Queue</h2><div class="card" id="queue"></div>
   <h2>Add songs</h2>
   <div class="card"><div class="row"><input id="q" placeholder="Search Spotify" style="flex:1"><button data-a="search">Search</button></div><div id="res"></div></div>
-  <h2>Queue</h2><div class="card" id="queue"></div>
 
   <div class="ho">
     <h2>Rules</h2>
@@ -109,11 +109,13 @@ async function api(path,method='GET',body){
 const S={queue:[],cur:null,playing:false,votes:[],set:V.set};
 const names={},conns={};let stream=null,sentFor=null;
 const view=()=>({t:'state',queue:S.queue,cur:S.cur,playing:S.playing,votes:S.votes.length,set:S.set});
-function push(){V=view();draw();Object.values(conns).forEach(c=>c.open&&c.send(V))}
+function push(){V=view();Object.values(conns).forEach(c=>c.open&&c.send(V));draw()}
 
 async function onMsg(id,m,reply){
   const s=S.set,host=id=='host';
   if(m.t=='hello'){names[id]=String(m.name||'Guest').slice(0,20);if(stream)call(id);push()}
+  else if(m.t=='answer'){const pc=pcs[id];if(pc){await pc.setRemoteDescription({type:'answer',sdp:m.sdp});flush(pc)}}
+  else if(m.t=='ice'){if(pcs[id])addIce(pcs[id],m.c)}
   else if(m.t=='search'){
     try{const r=await api('/search?type=track&limit=10&q='+encodeURIComponent(String(m.q).slice(0,100)));
       reply({t:'res',r:r.tracks.items.map(x=>({uri:x.uri,name:x.name,artists:x.artists.map(a=>a.name).join(', '),img:x.album.images.slice(-1)[0]?.url||''}))})}
@@ -145,18 +147,28 @@ async function poll(){
   push();
 }
 
-/* ---------- Host: audio relay ---------- */
-function call(id){
-  const a=new MediaStream(stream.getAudioTracks());
-  peer.call(id,a,{sdpTransform:s=>s.replace('useinbandfec=1','useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate=192000')});
+/* ---------- Host: audio relay (WebRTC, signalled over the data channel) ---------- */
+const ICE={iceServers:[{urls:'stun:stun.l.google.com:19302'}]},pcs={},ast={};
+const flush=pc=>(pc._p||[]).splice(0).forEach(c=>pc.addIceCandidate(c).catch(()=>{}));
+const addIce=(pc,c)=>pc.remoteDescription?pc.addIceCandidate(c).catch(()=>{}):(pc._p=pc._p||[]).push(c);
+async function call(id){
+  if(!stream||!conns[id])return;
+  pcs[id]?.close();
+  const pc=pcs[id]=new RTCPeerConnection(ICE);
+  stream.getAudioTracks().forEach(t=>{t.contentHint='music';pc.addTrack(t,stream)});
+  pc.onicecandidate=e=>e.candidate&&conns[id]?.send({t:'ice',c:e.candidate});
+  pc.onconnectionstatechange=()=>{ast[id]=pc.connectionState;draw()};
+  const o=await pc.createOffer();
+  await pc.setLocalDescription({type:'offer',sdp:o.sdp.replace('useinbandfec=1','useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate=160000')});
+  conns[id]?.send({t:'offer',sdp:pc.localDescription.sdp});
 }
 async function share(){
   let d;
-  try{d=await navigator.mediaDevices.getDisplayMedia({video:true,audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}})}catch(e){return}
-  if(!d.getAudioTracks().length){d.getTracks().forEach(t=>t.stop());return say('No audio was shared. Choose the Spotify tab and tick “Share tab audio”.')}
-  say(''); stream=d; $('#shst').textContent='Sharing ✓';
-  d.getVideoTracks()[0].onended=()=>{stream=null;$('#shst').textContent='Stopped'};
-  Object.keys(conns).forEach(call);
+  try{d=await navigator.mediaDevices.getDisplayMedia({video:true,audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}})}catch(e){return say('Sharing was cancelled.')}
+  if(!d.getAudioTracks().length){d.getTracks().forEach(t=>t.stop());return say('No audio was shared. Pick the “Chrome Tab” option, choose the Spotify tab and tick “Also share tab audio”.')}
+  say('');stream=d;$('#shst').textContent='Sharing ✓';
+  d.getVideoTracks()[0].onended=()=>{stream=null;Object.values(pcs).forEach(p=>p.close());$('#shst').textContent='Stopped';draw()};
+  Object.keys(conns).forEach(id=>call(id));draw();
 }
 
 /* ---------- Host: networking ---------- */
@@ -167,7 +179,7 @@ function startHost(){
   peer.on('connection',c=>{
     conns[c.peer]=c;
     c.on('data',m=>onMsg(c.peer,m,r=>c.send(r)));
-    c.on('close',()=>{delete conns[c.peer];delete names[c.peer];draw()});
+    c.on('close',()=>{pcs[c.peer]?.close();delete pcs[c.peer];delete ast[c.peer];delete conns[c.peer];delete names[c.peer];draw()});
   });
 }
 
@@ -179,22 +191,39 @@ function joinRoom(){
   peer.on('open',id=>{me=id;
     conn=peer.connect('hj-'+roomId,{reliable:true});
     conn.on('open',()=>{say('');conn.send({t:'hello',name})});
-    conn.on('data',got);
+    conn.on('data',m=>m.t=='offer'||m.t=='ice'?rtc(m):got(m));
     conn.on('close',()=>say('Disconnected from the host. Reload to rejoin.'));
   });
-  peer.on('call',c=>{c.answer();c.on('stream',s=>{$('#au').srcObject=s;$('#au').play().catch(()=>{})})});
   peer.on('error',e=>say(e.type=='peer-unavailable'?'The host isn’t online yet.':'Network problem: '+e.type));
   send=m=>conn&&conn.open&&conn.send(m);
+}
+
+let gpc;
+async function rtc(m){
+  const gs=t=>$('#gst').textContent=t;
+  if(m.t=='ice')return gpc&&addIce(gpc,m.c);
+  gpc?.close();
+  const pc=gpc=new RTCPeerConnection(ICE);
+  pc.onicecandidate=e=>e.candidate&&send({t:'ice',c:e.candidate});
+  pc.onconnectionstatechange=()=>gs(pc.connectionState=='connected'?'Live ✓':pc.connectionState=='failed'?'Audio connection failed. Reload and rejoin.':'Connecting audio…');
+  pc.ontrack=e=>{
+    try{e.receiver.jitterBufferTarget=60}catch(_){}
+    const au=$('#au');au.srcObject=new MediaStream([e.track]);au.play().catch(()=>gs('Press ▶ to start the audio'));
+  };
+  await pc.setRemoteDescription({type:'offer',sdp:m.sdp});flush(pc);
+  const a=await pc.createAnswer();
+  await pc.setLocalDescription({type:'answer',sdp:a.sdp.replace('useinbandfec=1','useinbandfec=1;stereo=1;sprop-stereo=1')});
+  send({t:'answer',sdp:pc.localDescription.sdp});
 }
 
 /* ---------- UI ---------- */
 function got(m){
   if(m.t=='state'){V=m;draw()}
   else if(m.t=='res'){R=m.r;drawRes()}
-  else if(m.t=='err')say(m.m);
+  else if(m.t=='err'){say(m.m);V={...V,queue:V.queue.filter(q=>!q.tmp)};draw();R.forEach(r=>r.added=false);drawRes()}
 }
 function drawRes(){
-  $('#res').innerHTML=R.map((r,i)=>`<div class="t"><img src="${esc(r.img)}" alt=""><div class="grow"><b>${esc(r.name)}</b><small>${esc(r.artists)}</small></div><button data-a="add" data-i="${i}">Add</button></div>`).join('')||'';
+  $('#res').innerHTML=R.map((r,i)=>`<div class="t"><img src="${esc(r.img)}" alt=""><div class="grow"><b>${esc(r.name)}</b><small>${esc(r.artists)}</small></div><button data-a="add" data-i="${i}" ${r.added?'disabled':''}>${r.added?'Added':'Add'}</button></div>`).join('')||'';
 }
 function draw(){
   const c=V.cur;
@@ -203,7 +232,7 @@ function draw(){
   $('#queue').innerHTML=V.queue.map(q=>`<div class="t"><img src="${esc(q.img)}" alt=""><div class="grow"><b>${esc(q.name)}</b><small>${esc(q.artists)} · added by ${esc(q.who)}${q.ok?'':' · waiting for approval'}</small></div>`+
     (isHost&&!q.ok?`<button data-a="ok" data-id="${esc(q.id)}">Approve</button>`:'')+
     (isHost||q.by==me?`<button class="g" data-a="rm" data-id="${esc(q.id)}">Remove</button>`:'')+`</div>`).join('')||'<small>The queue is empty. Search for a song above.</small>';
-  if(isHost)$('#guests').innerHTML=Object.keys(conns).map(id=>`<div class="t"><div class="grow">${esc(names[id]||'Joining…')}</div><button class="g" data-a="kick" data-id="${esc(id)}">Kick</button></div>`).join('')||'<small>Nobody has joined yet.</small>';
+  if(isHost)$('#guests').innerHTML=Object.keys(conns).map(id=>`<div class="t"><div class="grow">${esc(names[id]||'Joining…')}<small>${stream?'audio: '+(ast[id]||'connecting'):'no audio shared yet'}</small></div><button class="g" data-a="kick" data-id="${esc(id)}">Kick</button></div>`).join('')||'<small>Nobody has joined yet.</small>';
 }
 function doSearch(){const q=$('#q').value.trim();if(q)send({t:'search',q})}
 
@@ -213,7 +242,9 @@ document.addEventListener('click',async e=>{
   if(a=='login')login();
   else if(a=='join')joinRoom();
   else if(a=='search')doSearch();
-  else if(a=='add'){send({t:'add',track:R[b.dataset.i]})}
+  else if(a=='add'){const r=R[b.dataset.i];r.added=true;drawRes();
+    if(!isHost){V={...V,queue:[...V.queue,{id:r.uri.slice(14),name:r.name,artists:r.artists,img:r.img,by:me,who:'You',ok:true,tmp:true}]};draw()}
+    send({t:'add',track:r})}
   else if(a=='rm')send({t:'rm',id});
   else if(a=='skip')send({t:'skip'});
   else if(a=='copy'){await navigator.clipboard.writeText($('#inv').value);b.textContent='Copied'}
