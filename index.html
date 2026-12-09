@@ -8,11 +8,11 @@
 @font-face{font-family:"Cool Jazz";src:local("Cool Jazz"),local("CoolJazz"),local("Cooljazz"),url("cooljazz.woff2") format("woff2"),url("cooljazz.ttf") format("truetype")}
 :root{--bg:#1c1233;--card:#2a1d49;--in:#3a2a60;--fg:#fbf3e8;--mut:#b4a6d4;--ac:#ff8a3d}
 *{box-sizing:border-box}
-body{margin:0;min-height:100vh;font:16px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;background:var(--bg) url(backdrop.jpg) 0 0/256px 256px repeat;color:var(--fg)}
+body{margin:0;min-height:100vh;font:16px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;background:var(--bg) url(background.jpg) 0 0/256px 256px repeat;color:var(--fg)}
 body::before{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;background:linear-gradient(160deg,rgba(58,42,96,.80),rgba(28,18,51,.92) 70%,rgba(255,138,61,.14))}
 main{max-width:620px;margin:0 auto;padding:18px 16px 60px}
 h1{display:flex;align-items:center;gap:.2em;font:400 2.4rem/1 Georgia,serif;margin:.3em 0 .6em}
-.h-a{color:#000;font-family:"Segoe UI Symbol","Noto Sans Symbols 2","Apple Symbols",Arial,sans-serif;font-weight:900;text-shadow:0 0 6px rgba(255,255,255,.6)}
+.h-a{color:#000;text-shadow:0 0 8px rgba(255,255,255,.45)}
 .h-hr{font-family:Impact,Anton,"Arial Narrow",sans-serif;font-weight:400;letter-spacing:.08em;color:#fff;-webkit-text-stroke:4px #000;paint-order:stroke fill}
 .h-f{font-family:"Cool Jazz","Lobster",cursive;font-size:1.2em;color:#FF3636}
 .by{color:var(--ac)}
@@ -40,7 +40,7 @@ body.guest .ho,body.host .go{display:none}
 #msg:not(:empty){position:sticky;top:8px;z-index:9;background:var(--in);border-radius:8px;padding:8px 12px;box-shadow:0 4px 14px rgba(0,0,0,.4)}
 </style></head>
 <body><main>
-<h1 aria-label="A.H.R.F."><span class="h-a" aria-hidden="true">&#x1F150;&#xFE0E;</span><span class="h-hr" aria-hidden="true">HR</span><span class="h-f" aria-hidden="true">F</span></h1>
+<h1 aria-label="A.H.R.F."><span class="h-a" aria-hidden="true">Ⓐ</span><span class="h-hr" aria-hidden="true">HR</span><span class="h-f" aria-hidden="true">F</span></h1>
 <div id="msg"></div>
 
 <section id="login" hidden>
@@ -137,8 +137,8 @@ async function onMsg(id,m,reply){
   const s=S.set,host=id=='host';
   if(!host&&m.t!='hello'&&!names[id])return;
   if(m.t=='hello'){names[id]=String(m.name||'Guest').slice(0,20);if(stream)call(id);push()}
-  else if(m.t=='answer'){const pc=pcs[id];if(pc){await pc.setRemoteDescription({type:'answer',sdp:m.sdp});flush(pc)}}
-  else if(m.t=='ice'){if(pcs[id])addIce(pcs[id],m.c)}
+  else if(m.t=='answer'){const pc=pcs[id];if(pc&&m.seq===pc._seq){try{await pc.setRemoteDescription({type:'answer',sdp:m.sdp});flush(pc)}catch(_){}}}
+  else if(m.t=='ice'){if(pcs[id]&&m.seq===pcs[id]._seq)addIce(pcs[id],m.c)}
   else if(m.t=='search'){
     try{const r=await api('/search?type=track&limit=10&q='+encodeURIComponent(String(m.q).slice(0,100)));
       reply({t:'res',r:r.tracks.items.map(x=>({uri:x.uri,name:x.name,artists:x.artists.map(a=>a.name).join(', '),img:x.album.images.slice(-1)[0]?.url||''}))})}
@@ -154,17 +154,37 @@ async function onMsg(id,m,reply){
   else if(m.t=='rm'){const q=S.queue.find(q=>q.id==m.id);if(q&&(host||q.by==key(id))){S.queue=S.queue.filter(x=>x!=q);push()}}
   else if(m.t=='skip'){
     if(!S.votes.includes(key(id)))S.votes.push(key(id));
-    if(host||S.votes.length>=s.skip){S.votes=[];api('/me/player/next','POST').catch(e=>say(e.message))}
+    if(host||S.votes.length>=s.skip){S.votes=[];toNext().catch(e=>say(e.message))}
     push()}
 }
+/* Go to the next song. If the app queue has an approved song, it ALWAYS plays first:
+   it is put into Spotify's queue, we wait until Spotify really lists it as next, then skip.
+   The playlist/album stays as Spotify's context and continues afterwards. */
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+async function toNext(){
+  const n=S.queue.find(q=>q.ok);
+  if(!n)return api('/me/player/next','POST');
+  if(!S.cur){await api('/me/player/play','PUT',{uris:[n.uri]});return}
+  if(inSq!=n.uri){await api('/me/player/queue?uri='+encodeURIComponent(n.uri),'POST');inSq=n.uri}
+  for(let i=0;i<10;i++){
+    const q=await api('/me/player/queue'),l=q.queue||[];
+    if(l[0]?.uri==n.uri){await api('/me/player/next','POST');return}
+    if(i==5&&!l.some(x=>x.uri==n.uri))await api('/me/player/queue?uri='+encodeURIComponent(n.uri),'POST');
+    await sleep(400);
+  }
+  /* Spotify never listed it first: play it directly so the guest's song is never skipped over */
+  await api('/me/player/play','PUT',{uris:[n.uri]});inSq=null;
+  warn('Spotify was slow to queue that song, so it was started directly.');
+}
 async function poll(){
+  if(AC&&AC.state!='running')AC.resume().catch(()=>{});
   try{const p=await api('/me/player'),it=p.item;
     if(it){
       if(S.cur?.id!=it.id){S.votes=[];if(inSq&&inSq==it.uri)inSq=null;const i=S.queue.findIndex(q=>q.id==it.id&&q.ok);if(i>=0)S.queue.splice(i,1)}
       S.cur={id:it.id,name:it.name,artists:it.artists.map(a=>a.name).join(', '),img:it.album.images.slice(-1)[0]?.url||''};
       S.playing=p.is_playing;
       const nx=S.queue.find(q=>q.ok);
-      if(nx&&sentFor!=it.id&&it.duration_ms-p.progress_ms<10000){sentFor=it.id;await api('/me/player/queue?uri='+encodeURIComponent(nx.uri),'POST');inSq=nx.uri}
+      if(nx&&sentFor!=it.id&&inSq!=nx.uri&&it.duration_ms-p.progress_ms<20000){sentFor=it.id;try{await api('/me/player/queue?uri='+encodeURIComponent(nx.uri),'POST');inSq=nx.uri}catch(e){sentFor=null;warn('Could not queue next song: '+e.message)}}
     }else{S.cur=null;S.playing=false}
   }catch(e){}
   push();
@@ -177,20 +197,26 @@ function letSleep(){try{wl&&wl.release()}catch(e){}wl=null}
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState=='visible'&&isHost&&stream)keepAwake()});
 
 /* ---------- Host: audio relay (WebRTC, signalled over the data channel) ---------- */
-const ICE={iceServers:[{urls:'stun:stun.l.google.com:19302'}]},pcs={},ast={};
+/* Audio uses the same STUN+TURN servers PeerJS uses for the data channel. Add your own TURN server here for best reliability:
+   e.g. EXTRA_ICE=[{urls:'turn:your.server:3478',username:'user',credential:'pass'}] */
+const EXTRA_ICE=[];
+const iceCfg=()=>({iceServers:[...(peer?.options?.config?.iceServers||[{urls:'stun:stun.l.google.com:19302'}]),...EXTRA_ICE]});
+let seqN=0;const pcs={},ast={};
 const flush=pc=>(pc._p||[]).splice(0).forEach(c=>pc.addIceCandidate(c).catch(()=>{}));
 const addIce=(pc,c)=>pc.remoteDescription?pc.addIceCandidate(c).catch(()=>{}):(pc._p=pc._p||[]).push(c);
 async function call(id){
   if(!stream||!conns[id])return;
-  pcs[id]?.close();
-  const pc=pcs[id]=new RTCPeerConnection(ICE);
+  clearTimeout(pcs[id]?._t);pcs[id]?.close();
+  const pc=pcs[id]=new RTCPeerConnection(iceCfg());pc._seq=++seqN;
   pc.addTrack(musicDest.stream.getAudioTracks()[0],musicDest.stream);
   if(micDest)pc.addTrack(micDest.stream.getAudioTracks()[0],micDest.stream);
-  pc.onicecandidate=e=>e.candidate&&conns[id]?.send({t:'ice',c:e.candidate.toJSON()});
-  pc.onconnectionstatechange=()=>{ast[id]=pc.connectionState;draw()};
+  pc.onicecandidate=e=>e.candidate&&conns[id]?.send({t:'ice',c:e.candidate.toJSON(),seq:pc._seq});
+  pc.onconnectionstatechange=()=>{const s=pc.connectionState;ast[id]=s;draw();clearTimeout(pc._t);
+    /* connection lost: build a fresh one automatically */
+    if(s=='failed'||s=='disconnected')pc._t=setTimeout(()=>{if(pcs[id]===pc&&conns[id]?.open&&stream)call(id)},s=='failed'?1000:6000)};
   const o=await pc.createOffer();
   await pc.setLocalDescription({type:'offer',sdp:o.sdp.replace('useinbandfec=1','useinbandfec=1;stereo=1;sprop-stereo=1')});
-  conns[id]?.send({t:'offer',sdp:pc.localDescription.sdp,mic:micDest?.stream.id});
+  conns[id]?.send({t:'offer',sdp:pc.localDescription.sdp,mic:micDest?.stream.id,seq:pc._seq});
 }
 async function share(){
   if(!navigator.mediaDevices?.getDisplayMedia)return say('This browser can’t share screen audio (Chrome on Android and iOS don’t support it). Host from a computer with Chrome or Edge.');
@@ -226,6 +252,7 @@ function startHost(){
   peer=new Peer('hj-'+LS.room);
   peer.on('error',e=>{if(e.type=='unavailable-id'){say('Reconnecting room…');setTimeout(()=>{peer.destroy();startHost()},3000)}else say('Network problem: '+e.type)});
   peer.on('open',()=>say(''));
+  peer.on('disconnected',()=>setTimeout(()=>{try{if(!peer.destroyed&&peer.disconnected)peer.reconnect()}catch(_){}},2000));
   peer.on('connection',c=>{
     const old=conns[c.peer];conns[c.peer]=c;if(old&&old!==c)old.close();
     c.on('data',m=>onMsg(c.peer,m,r=>c.send(r)));
@@ -247,6 +274,7 @@ function retry(){
   if(kicked||peer.destroyed)return;
   if(peer.disconnected){peer.reconnect();return later(2000)}
   if(!peer.open)return later(2000);
+  if(conn&&conn.open)return;
   connect();
 }
 function joinRoom(){
@@ -254,6 +282,7 @@ function joinRoom(){
   $('#join').hidden=true; $('#room').hidden=false; say('Connecting…');
   peer=new Peer();
   peer.once('open',connect);
+  peer.on('disconnected',()=>{if(!kicked)later(1500)});
   peer.on('error',e=>{if(e.type=='peer-unavailable'){say('The host isn’t online yet. Retrying…');later(4000)}else say('Network problem: '+e.type)});
   send=m=>conn&&conn.open&&conn.send(m);
 }
@@ -263,20 +292,32 @@ document.addEventListener('visibilitychange',()=>{
   if(isHost||document.visibilityState!='visible'||!peer)return;
   const au=$('#au');if(au.srcObject&&au.paused)au.play().catch(()=>{});
   if(!conn||!conn.open)later(300);
-  else if(gpc&&gpc.connectionState!='connected')send({t:'hello',name:LS.gname||'Guest'});
+  else if(gpc&&gpc.connectionState!='connected')reaudio();
 });
+let lastHello=0,lastPk=0,stall=0;
+const reaudio=()=>{if(Date.now()-lastHello<8000)return;lastHello=Date.now();send({t:'hello',name:LS.gname||'Guest'})};
+/* watchdog: if the host is sharing but no audio packets arrive for ~9 s (or audio never connected), ask for a fresh connection */
+setInterval(async()=>{
+  if(isHost||kicked||!V.audio||!conn?.open)return;
+  const au=$('#au');if(au.srcObject&&au.paused&&document.hidden)au.play().catch(()=>{});
+  let n=null;
+  if(gpc&&gpc.connectionState=='connected'){n=0;try{(await gpc.getStats()).forEach(r=>{if(r.type=='inbound-rtp'&&r.kind=='audio')n+=r.packetsReceived||0})}catch(_){n=null}}
+  if(n!==null&&n>lastPk){lastPk=n;stall=0;return}
+  lastPk=n||0;
+  if(++stall>=3){stall=0;reaudio()}
+},3000);
 
-let gpc;
+let gpc;const early={};
 async function rtc(m){
   const gs=t=>$('#gst').textContent=t;
-  if(m.t=='ice')return gpc&&addIce(gpc,m.c);
+  if(m.t=='ice'){if(gpc&&gpc._seq===m.seq)addIce(gpc,m.c);else(early[m.seq]=early[m.seq]||[]).push(m.c);return}
+  for(const k in early)if(+k<m.seq)delete early[k];
   gpc?.close();
-  const pc=gpc=new RTCPeerConnection(ICE);
-  pc.onicecandidate=e=>e.candidate&&send({t:'ice',c:e.candidate.toJSON()});
+  const pc=gpc=new RTCPeerConnection(iceCfg());pc._seq=m.seq;
+  pc.onicecandidate=e=>e.candidate&&send({t:'ice',c:e.candidate.toJSON(),seq:m.seq});
   const hm=()=>new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});
   pc.onconnectionstatechange=()=>{const s=pc.connectionState;
-    gs(s=='connected'?'Live ✓':s=='failed'?'Audio dropped at '+hm()+'. Reconnecting…':s=='disconnected'?'Audio interrupted at '+hm()+'…':'Connecting audio…');
-    if(s=='failed')setTimeout(()=>{if(pc===gpc)send({t:'hello',name:LS.gname||'Guest'})},1500)};
+    gs(s=='connected'?'Live ✓':s=='failed'?'Audio dropped at '+hm()+'. Reconnecting…':s=='disconnected'?'Audio interrupted at '+hm()+'…':'Connecting audio…');};
   pc.ontrack=e=>{
     if(e.streams[0]&&e.streams[0].id===m.mic){const mi=$('#mic');mi.srcObject=new MediaStream([e.track]);mi.play().catch(()=>{});return}
     try{e.receiver.jitterBufferTarget=JITTER_MS}catch(_){}
@@ -284,10 +325,11 @@ async function rtc(m){
     const au=$('#au');au.srcObject=new MediaStream([e.track]);au.play().catch(()=>gs('Press ▶ to start the audio'));
   };
   await pc.setRemoteDescription({type:'offer',sdp:m.sdp});flush(pc);
+  (early[m.seq]||[]).forEach(c=>addIce(pc,c));delete early[m.seq];
   const a=await pc.createAnswer();
   /* the receiver's fmtp tells the host how much bitrate to send */
   await pc.setLocalDescription({type:'answer',sdp:a.sdp.replace('useinbandfec=1','useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate='+BITRATE)});
-  send({t:'answer',sdp:pc.localDescription.sdp});
+  send({t:'answer',sdp:pc.localDescription.sdp,seq:m.seq});
 }
 
 /* ---------- UI ---------- */
@@ -328,11 +370,7 @@ document.addEventListener('click',async e=>{
   else if(a=='share')share();
   else if(a=='reaudio')send({t:'hello',name:LS.gname||'Guest'});
   else if(a=='pp')await api('/me/player/'+(S.playing?'pause':'play'),'PUT');
-  else if(a=='start'){const n=S.queue.find(q=>q.ok);if(!n)return say('No approved songs in the queue.');
-    if(S.cur){ /* use Spotify's queue + next, so the playlist/album keeps going afterwards */
-      if(inSq!=n.uri){await api('/me/player/queue?uri='+encodeURIComponent(n.uri),'POST');inSq=n.uri}
-      await api('/me/player/next','POST')}
-    else await api('/me/player/play','PUT',{uris:[n.uri]})}
+  else if(a=='start'){if(!S.queue.some(q=>q.ok))return say('No approved songs in the queue.');await toNext()}
   else if(a=='ok'){const q=S.queue.find(q=>q.id==id);if(q){q.ok=true;push()}}
   else if(a=='kick'){const c=conns[id];try{c?.send({t:'kick'})}catch(_){}drop(id);setTimeout(()=>c?.close(),300);push()}
   }catch(err){say(err.message)}
