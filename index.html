@@ -550,39 +550,43 @@ for(const [k,f] of [['s-add',x=>S.set.canAdd=x.checked],['s-appr',x=>S.set.appro
 
 /* ---------- Host: mixing (music + voice + radio moderator styles) ---------- */
 let AC=null,musicSrc,musicG,musicDest;
-let micSrc,micHP,micLow,micBody,micPresence,micComp,micG,micDry,micConvolver,micWet,micDest,talking=false;
-const MIC_BOOST=4; // +12 dB microphone trim after compression
+let micSrc,micHP,micLow,micBody,micPresence,micComp,micAnalyser,micAutoGain,micG;
+let micDry,micConvolver,micWet,micBus,micLimiter,micDest,talking=false;
+let micAgcTimer=null,micMeterData=null;
+const MIC_AGC_TARGET=.16;       // target post-compressor voice RMS, roughly -16 dBFS
+const MIC_AGC_MIN=1.5;           // always give the microphone some makeup gain
+const MIC_AGC_MAX=24;            // up to about +27.6 dB for quiet microphones
 const ctx=()=>{AC=AC||new AudioContext({latencyHint:'interactive'});if(AC.state==='suspended')AC.resume();return AC};
 
 const VOICE_STYLES={
   studio:{
     label:'Studio',
-    description:'Clean, close studio voice: gentle warmth, a little low-mid cleanup and clear speech presence. No added reverb.',
-    hp:80,lowHz:140,lowDb:1.5,bodyHz:280,bodyDb:-1.5,bodyQ:.85,presHz:3200,presDb:2.5,presQ:.85,wet:0
+    description:'Clear close-mic broadcast voice: restrained low end, slightly reduced muddiness and a strong speech-presence lift. Dry sound.',
+    hp:78,lowHz:145,lowDb:0,bodyHz:285,bodyDb:-3.0,bodyQ:.95,presHz:3600,presDb:5.0,presQ:.9,wet:0
   },
   warm:{
     label:'Warm boom',
-    description:'Classic warm moderator sound: fuller low end and chest resonance, with a modest presence lift so the voice stays intelligible. No added reverb.',
-    hp:65,lowHz:130,lowDb:5,bodyHz:230,bodyDb:1.8,bodyQ:.8,presHz:2900,presDb:2,presQ:.9,wet:0
+    description:'Noticeably fuller chest tone with stronger bass warmth and a presence lift to keep words intelligible. Dry, intimate radio sound.',
+    hp:58,lowHz:115,lowDb:8,bodyHz:190,bodyDb:4.5,bodyQ:.8,presHz:2850,presDb:4.0,presQ:.95,wet:0
   },
   hall:{
     label:'Hall',
-    description:'Broadcast-style tone with a subtle small-hall tail. The reverb is deliberately restrained so speech remains clear.',
-    hp:75,lowHz:145,lowDb:2.5,bodyHz:270,bodyDb:-1.2,bodyQ:.85,presHz:3300,presDb:2.7,presQ:.85,wet:.13
+    description:'Broadcast EQ with a clearly audible, soft hall tail. Reverb is blended behind the dry voice so speech stays understandable.',
+    hp:75,lowHz:135,lowDb:2.5,bodyHz:265,bodyDb:-1.5,bodyQ:.9,presHz:3450,presDb:5.0,presQ:.9,wet:.30
   }
 };
 let activeVoiceStyle=VOICE_STYLES[LS.voiceStyle]?LS.voiceStyle:'studio';
 
-function makeHallImpulse(ac,seconds=1.45,decay=2.7){
+function makeHallImpulse(ac,seconds=1.8,decay=2.15){
   const length=Math.max(1,Math.floor(ac.sampleRate*seconds));
   const impulse=ac.createBuffer(2,length,ac.sampleRate);
   for(let ch=0;ch<2;ch++){
     const data=impulse.getChannelData(ch);
     for(let i=0;i<length;i++){
       const x=i/length;
-      // A diffuse, decaying impulse response generated locally (no external assets).
       const envelope=Math.pow(1-x,decay);
-      data[i]=(Math.random()*2-1)*envelope*(ch===0?1:.94);
+      // Dense, locally generated diffuse tail; no external audio asset is needed.
+      data[i]=(Math.random()*2-1)*envelope*(ch===0?1:.96);
     }
   }
   return impulse;
@@ -593,7 +597,7 @@ function applyVoiceStyle(style=activeVoiceStyle){
   activeVoiceStyle=style;
   LS.voiceStyle=style;
   const preset=VOICE_STYLES[style];
-  if(micHP){micHP.frequency.setTargetAtTime(preset.hp,AC.currentTime,.04)}
+  if(micHP)micHP.frequency.setTargetAtTime(preset.hp,AC.currentTime,.04);
   if(micLow){
     micLow.frequency.setTargetAtTime(preset.lowHz,AC.currentTime,.04);
     micLow.gain.setTargetAtTime(preset.lowDb,AC.currentTime,.04);
@@ -608,10 +612,9 @@ function applyVoiceStyle(style=activeVoiceStyle){
     micPresence.gain.setTargetAtTime(preset.presDb,AC.currentTime,.04);
     micPresence.Q.setTargetAtTime(preset.presQ,AC.currentTime,.04);
   }
-  if(micWet)micWet.gain.setTargetAtTime(preset.wet,AC.currentTime,.08);
+  if(micWet)micWet.gain.setTargetAtTime(preset.wet,AC.currentTime,.12);
   document.querySelectorAll('[data-voice-style]').forEach(button=>{
-    const selected=button.dataset.voiceStyle===style;
-    button.setAttribute('aria-pressed',String(selected));
+    button.setAttribute('aria-pressed',String(button.dataset.voiceStyle===style));
   });
   const desc=$('#voiceStyleDesc');
   if(desc)desc.textContent=preset.description;
@@ -630,14 +633,42 @@ function buildMusic(d){
   musicSrc.connect(musicG);musicG.connect(musicDest);
   musicDest.stream.getAudioTracks()[0].contentHint='music';mix();
 }
-/* Slider centre gives both music and voice 100%; the mic trim compensates for lower input level. */
+
+/*
+ * A real-time leveler compensates for different microphone sensitivities.
+ * It measures the compressed mic signal before makeup gain and smoothly
+ * raises quiet speech toward a consistent level. A final limiter catches peaks.
+ */
+function updateMicAutoGain(){
+  if(!micAnalyser||!micAutoGain||!micMeterData||!AC)return;
+  micAnalyser.getFloatTimeDomainData(micMeterData);
+  let sum=0;
+  for(let i=0;i<micMeterData.length;i++)sum+=micMeterData[i]*micMeterData[i];
+  const rms=Math.sqrt(sum/micMeterData.length);
+  let desired=MIC_AGC_MIN;
+  // Ignore near-digital-silence so the leveler does not amplify idle circuit noise.
+  if(micT?.enabled&&rms>.0008){
+    desired=Math.max(MIC_AGC_MIN,Math.min(MIC_AGC_MAX,MIC_AGC_TARGET/rms));
+  }
+  const current=micAutoGain.gain.value;
+  const timeConstant=desired > current ? 0.09 : 0.28;
+  micAutoGain.gain.setTargetAtTime(desired,AC.currentTime,timeConstant);
+}
+function startMicAutoGain(){
+  if(micAgcTimer)clearInterval(micAgcTimer);
+  micMeterData=new Float32Array(micAnalyser.fftSize);
+  micAgcTimer=setInterval(updateMicAutoGain,50);
+}
+
+/* Slider midpoint = full music + full voice. The voice leveler handles mic sensitivity. */
 function mix(){
-  const r=(+$('#mix').value)/100,vo=Math.min(1,2*r),mu=Math.min(1,2*(1-r));
-  $('#mixv').textContent=`While talking: music ${Math.round(mu*100)}% · voice ${Math.round(vo*100)}% (mic boosted)`;
+  const r=(+$('#mix').value)/100;
+  const vo=Math.min(1,2*r),mu=Math.min(1,2*(1-r));
+  $('#mixv').textContent=`While talking: music ${Math.round(mu*100)}% · voice ${Math.round(vo*100)}% (voice level automatically matched)`;
   if(!AC)return;
   const t=AC.currentTime;
-  musicG?.gain.setTargetAtTime(talking?mu:1,t,.02);
-  micG?.gain.setTargetAtTime(talking?vo*MIC_BOOST:0,t,.02);
+  musicG?.gain.setTargetAtTime(talking?mu:1,t,.025);
+  micG?.gain.setTargetAtTime(talking?vo:0,t,.025);
 }
 $('#mix').value=LS.mix??70;mix();
 $('#mix').addEventListener('input',e=>{LS.mix=e.target.value;mix()});
@@ -645,76 +676,93 @@ $('#mix').addEventListener('input',e=>{LS.mix=e.target.value;mix()});
 /* ---------- Host: push-to-talk ---------- */
 let micS=null,micT=null;const ptt=$('#ptt');
 async function micOn(){
-  // Keep echo cancellation enabled, but disable browser AGC/noise suppression:
-  // those can attenuate speech unpredictably while desktop music is playing.
-  try{micS=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:false,autoGainControl:false,channelCount:1}})}catch(e){return say('Microphone blocked: '+e.message)}
-  micT=micS.getAudioTracks()[0];micT.enabled=false;
+  // Disable browser AGC/noise suppression: the Web Audio chain now controls level and tone.
+  try{
+    micS=await navigator.mediaDevices.getUserMedia({
+      audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false,channelCount:1}
+    });
+  }catch(e){return say('Microphone blocked: '+e.message)}
+  micT=micS.getAudioTracks()[0];
+  micT.enabled=false;
+  micT.contentHint='speech';
   const ac=ctx();
   micSrc=ac.createMediaStreamSource(micS);
 
-  // Voice chain: rumble filter -> preset EQ -> gentle dynamics control -> mic trim.
+  // Voice EQ: rumble cut, preset warmth/body/presence, then speech compression.
   micHP=ac.createBiquadFilter();
-  micHP.type='highpass';
-  micHP.frequency.value=80;
-  micHP.Q.value=0.707;
+  micHP.type='highpass';micHP.frequency.value=78;micHP.Q.value=.707;
 
   micLow=ac.createBiquadFilter();
-  micLow.type='lowshelf';
-  micLow.frequency.value=140;
-  micLow.gain.value=1.5;
+  micLow.type='lowshelf';micLow.frequency.value=145;micLow.gain.value=0;
 
   micBody=ac.createBiquadFilter();
-  micBody.type=' peaking'.trim();
-  micBody.frequency.value=280;
-  micBody.Q.value=.85;
-  micBody.gain.value=-1.5;
+  micBody.type='peaking';micBody.frequency.value=285;micBody.Q.value=.95;micBody.gain.value=-3;
 
   micPresence=ac.createBiquadFilter();
-  micPresence.type='peaking';
-  micPresence.frequency.value=3200;
-  micPresence.Q.value=.85;
-  micPresence.gain.value=2.5;
+  micPresence.type='peaking';micPresence.frequency.value=3600;micPresence.Q.value=.9;micPresence.gain.value=5;
 
   micComp=ac.createDynamicsCompressor();
   micComp.threshold.value=-30;
-  micComp.knee.value=12;
-  micComp.ratio.value=4;
-  micComp.attack.value=0.005;
-  micComp.release.value=0.22;
+  micComp.knee.value=10;
+  micComp.ratio.value=3.5;
+  micComp.attack.value=.004;
+  micComp.release.value=.18;
 
+  micAnalyser=ac.createAnalyser();
+  micAnalyser.fftSize=2048;
+  micAnalyser.smoothingTimeConstant=.15;
+
+  micAutoGain=ac.createGain();
+  micAutoGain.gain.value=MIC_AGC_MIN;
   micG=ac.createGain();
   micG.gain.value=0;
-  micDest=ac.createMediaStreamDestination();
 
-  // Dry path stays full and direct; the Hall preset blends in a quiet convolved tail.
-  micDry=ac.createGain();
-  micDry.gain.value=.92;
+  // Dry and reverberant paths are recombined, then peak-limited before WebRTC.
+  micDry=ac.createGain();micDry.gain.value=.92;
   micConvolver=ac.createConvolver();
   micConvolver.normalize=true;
   micConvolver.buffer=makeHallImpulse(ac);
-  micWet=ac.createGain();
-  micWet.gain.value=0;
+  micWet=ac.createGain();micWet.gain.value=0;
+  micBus=ac.createGain();
+  micLimiter=ac.createDynamicsCompressor();
+  micLimiter.threshold.value=-2;
+  micLimiter.knee.value=0;
+  micLimiter.ratio.value=20;
+  micLimiter.attack.value=.003;
+  micLimiter.release.value=.12;
+  micDest=ac.createMediaStreamDestination();
+  micDest.stream.getAudioTracks()[0].contentHint='speech';
 
   micSrc.connect(micHP);
   micHP.connect(micLow);
   micLow.connect(micBody);
   micBody.connect(micPresence);
   micPresence.connect(micComp);
-  micComp.connect(micG);
+  micComp.connect(micAnalyser);
+  micAnalyser.connect(micAutoGain);
+  micAutoGain.connect(micG);
   micG.connect(micDry);
-  micDry.connect(micDest);
+  micDry.connect(micBus);
   micG.connect(micConvolver);
   micConvolver.connect(micWet);
-  micWet.connect(micDest);
+  micWet.connect(micBus);
+  micBus.connect(micLimiter);
+  micLimiter.connect(micDest);
+
   applyVoiceStyle(activeVoiceStyle);
+  startMicAutoGain();
   ptt.textContent='Hold to talk (or hold Space)';
-  if(stream)Object.keys(conns).forEach(id=>call(id));else say('Talk button ready. Start sharing audio so guests can hear you.');
+  if(stream)Object.keys(conns).forEach(id=>call(id));
+  else say('Talk button ready. Start sharing audio so guests can hear you.');
 }
 function talk(on){
   if(!micT)return;
   if(on&&!stream)say('Start sharing audio first.');
-  micT.enabled=on&&!!stream;talking=micT.enabled;mix();
-  ptt.style.background=micT.enabled?'#ff4d4d':'';ptt.style.color=micT.enabled?'#fff':'';
+  micT.enabled=on&&!!stream;
+  talking=micT.enabled;
+  mix();
+  ptt.style.background=micT.enabled?'#ff4d4d':'';
+  ptt.style.color=micT.enabled?'#fff':'';
   ptt.textContent=micT.enabled?'🎙 Talking…':'Hold to talk (or hold Space)';
 }
 ptt.addEventListener('pointerdown',e=>{e.preventDefault();if(!micT)return micOn();ptt.setPointerCapture(e.pointerId);talk(true)});
