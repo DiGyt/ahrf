@@ -38,8 +38,6 @@ body.guest .ho,body.host .go{display:none}
 [hidden]{display:none!important}
 #msg{color:#ffd29e;min-height:1.4em}
 #msg:not(:empty){position:sticky;top:8px;z-index:9;background:var(--in);border-radius:8px;padding:8px 12px;box-shadow:0 4px 14px rgba(0,0,0,.4)}
-#spotify-debug-panel summary{color:var(--fg)}
-#spotify-debug-log{color:#f5eede} 
 </style></head>
 <body><main>
 <h1 aria-label="A.H.R.F."><span class="h-a" aria-hidden="true">&#x1F150;&#xFE0E;</span><span class="h-hr" aria-hidden="true">HR</span><span class="h-f" aria-hidden="true">F</span></h1>
@@ -75,17 +73,6 @@ body.guest .ho,body.host .go{display:none}
     <div class="row"><button id="skip" data-a="skip">Skip</button>
       <span class="ho row"><button class="g" data-a="pp">Play / pause</button><button class="g" data-a="start">Play next in queue</button></span></div>
     <div class="go" style="margin-top:10px"><audio id="au" controls autoplay playsinline></audio><audio id="mic" autoplay playsinline hidden></audio><small id="gst" style="margin-top:6px">Waiting for the host to share audio…</small><button class="g" data-a="reaudio" style="margin-top:6px">Reconnect audio</button></div></div>
-  <details class="card ho" id="spotify-debug-panel" open>
-    <summary style="cursor:pointer;font-weight:700">Spotify diagnostics &amp; command log</summary>
-    <pre id="spotify-debug-status" style="white-space:pre-wrap;overflow-wrap:anywhere;margin:.6em 0;font:12px/1.4 ui-monospace,monospace">Not checked yet.</pre>
-    <div class="row" style="margin-bottom:8px">
-      <button class="g" data-a="spdiag">Refresh Spotify status</button>
-      <button class="g" data-a="spcopy">Copy debug log</button>
-      <button class="g" data-a="spclear">Clear log</button>
-    </div>
-    <pre id="spotify-debug-log" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:300px;overflow:auto;background:var(--in);padding:10px;border-radius:8px;font:12px/1.4 ui-monospace,monospace">Spotify log is empty.</pre>
-  </details>
-
   <h2>Queue</h2><div class="card" id="queue"></div>
   <h2>Add songs</h2>
   <div class="card"><div class="row"><input id="q" placeholder="Search Spotify" style="flex:1"><button data-a="search">Search</button></div><div id="res"></div></div>
@@ -126,21 +113,9 @@ async function login(){
 }
 /* ---------- Spotify API, active-device targeting and diagnostics ---------- */
 const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
-const spotifyLogEntries=[];
+// Temporary diagnostics panel removed; playback-control safeguards remain active.
+function spotifyLog(){ /* intentionally silent in the regular host interface */ }
 let spotifyCommandChain=Promise.resolve();
-function spotifyLog(level,event,data){
-  const entry={time:new Date().toLocaleTimeString(),level,event,data:data??null};
-  spotifyLogEntries.push(entry);
-  if(spotifyLogEntries.length>100)spotifyLogEntries.shift();
-  const fn=level==='error'?'error':level==='warn'?'warn':'log';
-  try{console[fn]('[A.H.R.F. Spotify]',entry)}catch(_){}
-  const el=$('#spotify-debug-log');
-  if(el)el.textContent=spotifyLogEntries.map(x=>{
-    let d='';try{d=x.data==null?'': ' '+JSON.stringify(x.data)}catch(_){d=' [unserializable]'}
-    return `${x.time} [${x.level.toUpperCase()}] ${x.event}${d}`;
-  }).join('\n')||'Spotify log is empty.';
-}
-function spotifyStatus(text){const el=$('#spotify-debug-status');if(el)el.textContent=text;}
 function spotifyErrorText(e){return `${e.message||e} (HTTP ${e.status||'network'})`;}
 
 async function tok(body){
@@ -297,26 +272,6 @@ async function playSingleTrack(track){
   spotifyLog('info','Album-context fallback playback verified',{track:track.name,trackId:track.id,albumUri});
 }
 
-async function refreshSpotifyDiagnostics(){
-  spotifyStatus('Checking Spotify playback, devices and queue…');
-  spotifyLog('info','Manual Spotify diagnostics started');
-  const results=await Promise.allSettled([
-    api('/me/player'),api('/me/player/devices'),api('/me/player/queue')
-  ]);
-  const p=results[0].status==='fulfilled'?results[0].value:{};
-  const d=results[1].status==='fulfilled'?results[1].value:{};
-  const q=results[2].status==='fulfilled'?results[2].value:{};
-  const summary={
-    playback:results[0].status==='fulfilled'?{track:p.item?.name||null,trackId:p.item?.id||null,isPlaying:p.is_playing??null,
-      progressMs:p.progress_ms??null,device:p.device?{name:p.device.name,id:p.device.id,type:p.device.type,active:p.device.is_active,restricted:p.device.is_restricted}:null,
-      disallows:p.actions?.disallows||null}:`ERROR: ${spotifyErrorText(results[0].reason)}`,
-    devices:results[1].status==='fulfilled'?(d.devices||[]).map(x=>({name:x.name,id:x.id,type:x.type,active:x.is_active,restricted:x.is_restricted})): `ERROR: ${spotifyErrorText(results[1].reason)}`,
-    queue:results[2].status==='fulfilled'?(q.queue||[]).slice(0,12).map(x=>({name:x.name,uri:x.uri})): `ERROR: ${spotifyErrorText(results[2].reason)}`
-  };
-  spotifyLog('info','Spotify diagnostics summary',summary);
-  spotifyStatus(JSON.stringify(summary,null,2));
-  return summary;
-}
 /* ---------- Host: state, rules, messages ---------- */
 const S={queue:[],cur:null,playing:false,votes:[],set:V.set};
 let hostName=LS.hname||'Host';
@@ -437,7 +392,6 @@ async function share(){
   say('');stream=d;buildMusic(d);
   d.getAudioTracks()[0].onended=()=>{spotifyLog('info','Shared audio track ended');stream=null;try{musicSrc.disconnect()}catch(_){}Object.values(pcs).forEach(p=>p.close());letSleep();$('#shst').textContent='Stopped';draw()};
   // Capture selection should not change Spotify's active Connect target; record it immediately after sharing.
-  refreshSpotifyDiagnostics().catch(e=>spotifyLog('error','Post-capture Spotify diagnostics failed',{error:e.message}));
   keepAwake();meter(d);Object.keys(conns).forEach(id=>call(id));draw();
 }
 function meter(d){
@@ -572,14 +526,6 @@ document.addEventListener('click',async e=>{
       setTimeout(()=>poll(),1000);
     }
   }
-  else if(a=='spdiag')await refreshSpotifyDiagnostics();
-  else if(a=='spcopy'){
-    const txt=spotifyLogEntries.map(x=>`${x.time} [${x.level.toUpperCase()}] ${x.event} ${JSON.stringify(x.data??'')}`).join('\n');
-    await navigator.clipboard.writeText(txt);warn('Spotify debug log copied.');
-  }
-  else if(a=='spclear'){
-    spotifyLogEntries.length=0;const el=$('#spotify-debug-log');if(el)el.textContent='Spotify log is empty.';spotifyLog('info','Log cleared');
-  }
   else if(a=='ok'){const q=S.queue.find(q=>q.id==id);if(q){q.ok=true;push()}}
   else if(a=='kick'){const c=conns[id];try{c?.send({t:'kick'})}catch(_){}drop(id);setTimeout(()=>c?.close(),300);push()}
   }catch(err){spotifyLog('error','UI action failed',{action:a,error:spotifyErrorText(err),payload:err.payload||null});warn(err.message)}
@@ -591,7 +537,8 @@ for(const [k,f] of [['s-add',x=>S.set.canAdd=x.checked],['s-appr',x=>S.set.appro
   $('#'+k).addEventListener('change',e=>{f(e.target);push()});
 
 /* ---------- Host: mixing (music + voice) ---------- */
-let AC=null,musicSrc,musicG,musicDest,micSrc,micG,micDest,talking=false;
+let AC=null,musicSrc,musicG,musicDest,micSrc,micHP,micComp,micG,micDest,talking=false;
+const MIC_BOOST=4; // +12 dB microphone trim before transmission, with compression to control peaks
 const ctx=()=>{AC=AC||new AudioContext({latencyHint:'interactive'});AC.resume();return AC};
 function buildMusic(d){
   const ac=ctx();try{musicSrc?.disconnect()}catch(_){}
@@ -603,10 +550,13 @@ function buildMusic(d){
 /* slider 0 = music only, 100 = voice only, middle = both at full volume; applies only while the talk button is held */
 function mix(){
   const r=(+$('#mix').value)/100,vo=Math.min(1,2*r),mu=Math.min(1,2*(1-r));
-  $('#mixv').textContent=`While talking: music ${Math.round(mu*100)}% · voice ${Math.round(vo*100)}%`;
-  if(!AC)return;const t=AC.currentTime;
+  $('#mixv').textContent=`While talking: music ${Math.round(mu*100)}% · voice ${Math.round(vo*100)}% (mic boosted)`;
+  if(!AC)return;
+  const t=AC.currentTime;
   musicG?.gain.setTargetAtTime(talking?mu:1,t,.02);
-  micG?.gain.setTargetAtTime(talking?vo:0,t,.02);
+  // The microphone is commonly much quieter than captured desktop audio.
+  // Apply +12 dB trim after compression so equal slider levels sound comparable.
+  micG?.gain.setTargetAtTime(talking?vo*MIC_BOOST:0,t,.02);
 }
 $('#mix').value=LS.mix??70;mix();
 $('#mix').addEventListener('input',e=>{LS.mix=e.target.value;mix()});
@@ -614,9 +564,32 @@ $('#mix').addEventListener('input',e=>{LS.mix=e.target.value;mix()});
 /* ---------- Host: push-to-talk ---------- */
 let micS=null,micT=null;const ptt=$('#ptt');
 async function micOn(){
-  try{micS=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}})}catch(e){return say('Microphone blocked: '+e.message)}
+  // Keep echo cancellation enabled, but disable browser AGC/noise suppression:
+  // those can attenuate speech unpredictably while desktop music is playing.
+  try{micS=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:false,autoGainControl:false,channelCount:1}})}catch(e){return say('Microphone blocked: '+e.message)}
   micT=micS.getAudioTracks()[0];micT.enabled=false;
-  const ac=ctx();micSrc=ac.createMediaStreamSource(micS);micG=ac.createGain();micG.gain.value=0;micDest=ac.createMediaStreamDestination();micSrc.connect(micG);micG.connect(micDest);ptt.textContent='Hold to talk (or hold Space)';
+  const ac=ctx();
+  micSrc=ac.createMediaStreamSource(micS);
+  micHP=ac.createBiquadFilter();
+  micHP.type='highpass';
+  micHP.frequency.value=85;
+  micHP.Q.value=0.707;
+  micComp=ac.createDynamicsCompressor();
+  micComp.threshold.value=-30;
+  micComp.knee.value=12;
+  micComp.ratio.value=4;
+  micComp.attack.value=0.005;
+  micComp.release.value=0.22;
+  micG=ac.createGain();
+  micG.gain.value=0;
+  micDest=ac.createMediaStreamDestination();
+  // High-pass removes rumble; compression evens speech dynamics; +12 dB trim
+  // brings voice closer to the level of the captured music without hard clipping.
+  micSrc.connect(micHP);
+  micHP.connect(micComp);
+  micComp.connect(micG);
+  micG.connect(micDest);
+  ptt.textContent='Hold to talk (or hold Space)';
   if(stream)Object.keys(conns).forEach(id=>call(id));else say('Talk button ready. Start sharing audio so guests can hear you.');
 }
 function talk(on){
@@ -631,8 +604,6 @@ ptt.addEventListener('pointerdown',e=>{e.preventDefault();if(!micT)return micOn(
 addEventListener('keydown',e=>{if(isHost&&micT&&e.code=='Space'&&!/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName)){e.preventDefault();if(!e.repeat)talk(true)}});
 addEventListener('keyup',e=>{if(isHost&&micT&&e.code=='Space'){e.preventDefault();talk(false)}});
 
-window.AHRFSpotifyDebug={refresh:refreshSpotifyDiagnostics,log:()=>spotifyLogEntries.slice(),command:(path,method='POST',body)=>spotifyCommand(path,method,body)};
-
 /* ---------- Boot ---------- */
 (async()=>{
   const code=new URLSearchParams(location.search).get('code');
@@ -643,6 +614,6 @@ window.AHRFSpotifyDebug={refresh:refreshSpotifyDiagnostics,log:()=>spotifyLogEnt
   $('#room').hidden=false;$('#inv').value=BASE+'#room='+LS.room;
   if(!navigator.mediaDevices?.getDisplayMedia){const sb=$('[data-a=share]');sb.disabled=true;sb.textContent='Screen sharing not supported on this device'}
   send=m=>onMsg('host',m,got);
-  startHost();draw();poll();setInterval(poll,2500);setTimeout(()=>refreshSpotifyDiagnostics().catch(e=>spotifyLog('error','Initial diagnostics failed',{error:e.message})),1200);
+  startHost();draw();poll();setInterval(poll,2500);
 })();
 </script></body></html>
