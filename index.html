@@ -70,8 +70,7 @@ body.guest .ho,body.host .go{display:none}
     <small id="mixv" style="white-space:normal"></small></div></div>
 
   <div class="card"><div id="now"></div>
-    <div class="row"><button id="skip" data-a="skip">Skip</button>
-      <span class="ho row"><button class="g" data-a="pp">Play / pause</button><button class="g" data-a="start">Play next in queue</button></span></div>
+    <div class="row"><span class="ho row"><button class="g" data-a="pp">Play / pause</button></span></div>
     <div class="go" style="margin-top:10px"><audio id="au" controls autoplay playsinline></audio><audio id="mic" autoplay playsinline hidden></audio><small id="gst" style="margin-top:6px">Waiting for the host to share audio…</small><button class="g" data-a="reaudio" style="margin-top:6px">Reconnect audio</button></div></div>
 
   <h2>Queue</h2><div class="card" id="queue"></div>
@@ -84,7 +83,6 @@ body.guest .ho,body.host .go{display:none}
       <label><input type="checkbox" id="s-add" checked> Guests can add songs</label>
       <label><input type="checkbox" id="s-appr"> Host approves each song first</label>
       <label>Max songs per guest in queue <input type="number" id="s-max" min="1" max="20" value="3"></label>
-      <label>Votes needed to skip <input type="number" id="s-skip" min="1" max="20" value="2"></label>
     </div>
     <h2>Guests</h2><div class="card" id="guests"></div>
   </div>
@@ -101,7 +99,7 @@ const say=t=>{$('#msg').textContent=t||''};
 let wt;const warn=t=>{say(t);clearTimeout(wt);wt=setTimeout(()=>say(''),7000)};
 /* Audio robustness knobs: more buffer = fewer dropouts (e.g. over VPN) but more delay */
 const JITTER_MS=400,BITRATE=96000;
-let V={queue:[],cur:null,playing:false,votes:0,set:{canAdd:true,approval:false,maxPer:3,skip:2}};
+let V={queue:[],cur:null,playing:false,set:{canAdd:true,approval:false,maxPer:3}};
 let R=[],peer,conn,me=isHost?'host':null,send;
 document.body.className=isHost?'host':'guest';
 
@@ -125,12 +123,12 @@ async function api(path,method='GET',body){
 }
 
 /* ---------- Host: state, rules, messages ---------- */
-const S={queue:[],cur:null,playing:false,votes:[],set:V.set};
+const S={queue:[],cur:null,playing:false,set:V.set};
 let hostName=LS.hname||'Host';
-const names={},conns={};let stream=null,sentFor=null,inSq=null; /* inSq = track we already put into Spotify's own queue */
+const names={},conns={};let stream=null,sentFor=null;
 /* A guest is identified by the name they joined with, so songs survive leaving and rejoining */
 const key=id=>id=='host'?'host':'g:'+names[id];
-const view=()=>({t:'state',queue:S.queue,cur:S.cur,playing:S.playing,votes:S.votes.length,set:S.set,audio:!!stream});
+const view=()=>({t:'state',queue:S.queue,cur:S.cur,playing:S.playing,set:S.set,audio:!!stream});
 function push(){V=view();Object.values(conns).forEach(c=>c.open&&c.send(V));draw()}
 
 async function onMsg(id,m,reply){
@@ -152,39 +150,16 @@ async function onMsg(id,m,reply){
       img:/^https:\/\/i\.scdn\.co\//.test(t.img)?t.img:'',by:key(id),who:host?hostName:names[id],ok:host||!s.approval});
     push()}
   else if(m.t=='rm'){const q=S.queue.find(q=>q.id==m.id);if(q&&(host||q.by==key(id))){S.queue=S.queue.filter(x=>x!=q);push()}}
-  else if(m.t=='skip'){
-    if(!S.votes.includes(key(id)))S.votes.push(key(id));
-    if(host||S.votes.length>=s.skip){S.votes=[];toNext().catch(e=>say(e.message))}
-    push()}
-}
-/* Go to the next song. If the app queue has an approved song, it ALWAYS plays first:
-   it is put into Spotify's queue, we wait until Spotify really lists it as next, then skip.
-   The playlist/album stays as Spotify's context and continues afterwards. */
-const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-async function toNext(){
-  const n=S.queue.find(q=>q.ok);
-  if(!n)return api('/me/player/next','POST');
-  if(!S.cur){await api('/me/player/play','PUT',{uris:[n.uri]});return}
-  if(inSq!=n.uri){await api('/me/player/queue?uri='+encodeURIComponent(n.uri),'POST');inSq=n.uri}
-  for(let i=0;i<10;i++){
-    const q=await api('/me/player/queue'),l=q.queue||[];
-    if(l[0]?.uri==n.uri){await api('/me/player/next','POST');return}
-    if(i==5&&!l.some(x=>x.uri==n.uri))await api('/me/player/queue?uri='+encodeURIComponent(n.uri),'POST');
-    await sleep(400);
-  }
-  /* Spotify never listed it first: play it directly so the guest's song is never skipped over */
-  await api('/me/player/play','PUT',{uris:[n.uri]});inSq=null;
-  warn('Spotify was slow to queue that song, so it was started directly.');
 }
 async function poll(){
   if(AC&&AC.state!='running')AC.resume().catch(()=>{});
   try{const p=await api('/me/player'),it=p.item;
     if(it){
-      if(S.cur?.id!=it.id){S.votes=[];if(inSq&&inSq==it.uri)inSq=null;const i=S.queue.findIndex(q=>q.id==it.id&&q.ok);if(i>=0)S.queue.splice(i,1)}
+      if(S.cur?.id!=it.id){const i=S.queue.findIndex(q=>q.id==it.id&&q.ok);if(i>=0)S.queue.splice(i,1)}
       S.cur={id:it.id,name:it.name,artists:it.artists.map(a=>a.name).join(', '),img:it.album.images.slice(-1)[0]?.url||''};
       S.playing=p.is_playing;
       const nx=S.queue.find(q=>q.ok);
-      if(nx&&sentFor!=it.id&&inSq!=nx.uri&&it.duration_ms-p.progress_ms<20000){sentFor=it.id;try{await api('/me/player/queue?uri='+encodeURIComponent(nx.uri),'POST');inSq=nx.uri}catch(e){sentFor=null;warn('Could not queue next song: '+e.message)}}
+      if(nx&&sentFor!=it.id&&it.duration_ms-p.progress_ms<10000){sentFor=it.id;await api('/me/player/queue?uri='+encodeURIComponent(nx.uri),'POST')}
     }else{S.cur=null;S.playing=false}
   }catch(e){}
   push();
@@ -345,7 +320,6 @@ function drawRes(){
 function draw(){
   const c=V.cur;
   $('#now').innerHTML=c?`<div class="now"><img src="${esc(c.img)}" alt=""><div class="grow"><b>${esc(c.name)}</b><small>${esc(c.artists)}</small></div></div>`:'<small>Nothing playing yet.</small>';
-  $('#skip').textContent=isHost?'Skip':`Vote to skip (${V.votes}/${V.set.skip})`;
   if(!isHost&&!gpc)$('#gst').textContent=V.audio?'The host is sharing audio. Connecting…':'Waiting for the host to share audio…';
   $('#queue').innerHTML=V.queue.map(q=>`<div class="t"><img src="${esc(q.img)}" alt=""><div class="grow"><b>${esc(q.name)}</b><small>${esc(q.artists)}</small><small class="by">added by ${esc(q.who)}${q.by==me?' (you)':''}${q.ok?'':' · waiting for approval'}</small></div>`+
     (isHost&&!q.ok?`<button data-a="ok" data-id="${esc(q.id)}">Approve</button>`:'')+
@@ -364,13 +338,11 @@ document.addEventListener('click',async e=>{
     if(!isHost){V={...V,queue:[...V.queue,{id:r.uri.slice(14),name:r.name,artists:r.artists,img:r.img,by:me,who:LS.gname||'Guest',ok:true,tmp:true}]};draw()}
     send({t:'add',track:r})}
   else if(a=='rm')send({t:'rm',id});
-  else if(a=='skip')send({t:'skip'});
   else if(a=='copy'){await navigator.clipboard.writeText($('#inv').value);b.textContent='Copied'}
   else if(a=='newroom'){LS.room=rnd(12);location.reload()}
   else if(a=='share')share();
   else if(a=='reaudio')send({t:'hello',name:LS.gname||'Guest'});
   else if(a=='pp')await api('/me/player/'+(S.playing?'pause':'play'),'PUT');
-  else if(a=='start'){if(!S.queue.some(q=>q.ok))return say('No approved songs in the queue.');await toNext()}
   else if(a=='ok'){const q=S.queue.find(q=>q.id==id);if(q){q.ok=true;push()}}
   else if(a=='kick'){const c=conns[id];try{c?.send({t:'kick'})}catch(_){}drop(id);setTimeout(()=>c?.close(),300);push()}
   }catch(err){say(err.message)}
@@ -378,7 +350,7 @@ document.addEventListener('click',async e=>{
 $('#hname').value=LS.hname||'';
 $('#hname').addEventListener('input',e=>{const v=e.target.value.trim().slice(0,20);LS.hname=v;hostName=v||'Host';S.queue.forEach(q=>{if(q.by=='host')q.who=hostName});push()});
 $('#q').addEventListener('keydown',e=>{if(e.key=='Enter')doSearch()});
-for(const [k,f] of [['s-add',x=>S.set.canAdd=x.checked],['s-appr',x=>S.set.approval=x.checked],['s-max',x=>S.set.maxPer=+x.value||1],['s-skip',x=>S.set.skip=+x.value||1]])
+for(const [k,f] of [['s-add',x=>S.set.canAdd=x.checked],['s-appr',x=>S.set.approval=x.checked],['s-max',x=>S.set.maxPer=+x.value||1]])
   $('#'+k).addEventListener('change',e=>{f(e.target);push()});
 
 /* ---------- Host: mixing (music + voice) ---------- */
