@@ -12,7 +12,7 @@ body{margin:0;min-height:100vh;font:16px/1.45 system-ui,-apple-system,"Segoe UI"
 body::before{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;background:linear-gradient(160deg,rgba(58,42,96,.80),rgba(28,18,51,.92) 70%,rgba(255,138,61,.14))}
 main{max-width:620px;margin:0 auto;padding:18px 16px 60px}
 h1{display:flex;align-items:center;gap:.2em;font:400 2.4rem/1 Georgia,serif;margin:.3em 0 .6em}
-.h-a{color:#000;text-shadow:0 0 8px rgba(255,255,255,.45)}
+.h-a{color:#000;font-family:"Segoe UI Symbol","Noto Sans Symbols 2","Apple Symbols",Arial,sans-serif;font-weight:900;text-shadow:0 0 6px rgba(255,255,255,.6)}
 .h-hr{font-family:Impact,Anton,"Arial Narrow",sans-serif;font-weight:400;letter-spacing:.08em;color:#fff;-webkit-text-stroke:4px #000;paint-order:stroke fill}
 .h-f{font-family:"Cool Jazz","Lobster",cursive;font-size:1.2em;color:#FF3636}
 .by{color:var(--ac)}
@@ -40,7 +40,7 @@ body.guest .ho,body.host .go{display:none}
 #msg:not(:empty){position:sticky;top:8px;z-index:9;background:var(--in);border-radius:8px;padding:8px 12px;box-shadow:0 4px 14px rgba(0,0,0,.4)}
 </style></head>
 <body><main>
-<h1 aria-label="A.H.R.F."><span class="h-a" aria-hidden="true">Ⓐ</span><span class="h-hr" aria-hidden="true">HR</span><span class="h-f" aria-hidden="true">F</span></h1>
+<h1 aria-label="A.H.R.F."><span class="h-a" aria-hidden="true">&#x1F150;&#xFE0E;</span><span class="h-hr" aria-hidden="true">HR</span><span class="h-f" aria-hidden="true">F</span></h1>
 <div id="msg"></div>
 
 <section id="login" hidden>
