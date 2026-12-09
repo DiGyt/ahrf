@@ -61,7 +61,7 @@ body.guest .ho,body.host .go{display:none}
 
 <section id="join" hidden>
   <b style="white-space:normal">You're invited</b>
-  <p>Pick a name, then join. Joining also starts the music on this device. Note that the name you enter here will be shared with other guest screens. This website does not store any data.</p>
+  <p>Pick a name, then join. Joining also starts the music on this device.</p>
   <div class="row"><input id="name" placeholder="Your name" maxlength="20" style="flex:1"><button data-a="join">Join and listen</button></div>
 </section>
 
@@ -89,7 +89,7 @@ body.guest .ho,body.host .go{display:none}
   <div class="card"><div id="now"></div>
     <div class="row"><button id="skip" data-a="skip">Skip</button>
       <span class="ho row"><button class="g" data-a="pp">Play / pause</button><button class="g" data-a="start">Play next in queue</button></span></div>
-    <div class="go" style="margin-top:10px"><audio id="au" controls autoplay playsinline></audio><audio id="mic" autoplay playsinline hidden></audio><small id="gst" style="margin-top:6px">Waiting for the host to share audio…</small><button class="g" data-a="reaudio" style="margin-top:6px">Reconnect audio</button></div></div>
+    <div class="go" style="margin-top:10px"><audio id="au" controls autoplay playsinline></audio><small id="gst" style="margin-top:6px">Waiting for the host to share audio…</small><button class="g" data-a="reaudio" style="margin-top:6px">Reconnect audio</button></div></div>
   <div class="card go online-card" id="onlineCard" aria-label="People online">
     <div class="online-heading">Online</div>
     <div class="online-people" id="onlinePeople" aria-live="polite"></div>
@@ -120,7 +120,8 @@ const rnd=n=>[...crypto.getRandomValues(new Uint8Array(n))].map(b=>'abcdefghijkm
 const say=t=>{$('#msg').textContent=t||''};
 let wt;const warn=t=>{say(t);clearTimeout(wt);wt=setTimeout(()=>say(''),7000)};
 /* Audio robustness knobs: more buffer = fewer dropouts (e.g. over VPN) but more delay */
-const JITTER_MS=400,BITRATE=96000;
+const JITTER_MS=400,BITRATE=96000,BITRATE_LOW=64000;
+const JITTER_BUFFER_MIN=400,JITTER_BUFFER_MID=600,JITTER_BUFFER_MAX=800;
 let V={queue:[],cur:null,playing:false,votes:0,set:{canAdd:true,approval:false,maxPer:3,skip:2}};
 let R=[],peer,conn,me=isHost?'host':null,send;
 document.body.className=isHost?'host':'guest';
@@ -296,18 +297,52 @@ async function playSingleTrack(track){
 /* ---------- Host: state, rules, messages ---------- */
 const S={queue:[],cur:null,playing:false,votes:[],set:V.set};
 let hostName=LS.hname||'Host';
-const names={},conns={};let stream=null,sentFor=null,inSq=null,queueSyncingFor=null,pollInFlight=false; /* inSq = track we already put into Spotify's own queue */
+const names={},conns={},clientPeers={},clientIds={};let stream=null,sentFor=null,inSq=null,queueSyncingFor=null,pollInFlight=false; /* inSq = track we already put into Spotify's own queue */
 /* A guest is identified by the name they joined with, so songs survive leaving and rejoining */
 const key=id=>id=='host'?'host':'g:'+names[id];
-const view=()=>({t:'state',queue:S.queue,cur:S.cur,playing:S.playing,votes:S.votes.length,set:S.set,audio:!!stream,online:[{role:'host',name:hostName||'Host'},...Object.keys(conns).filter(id=>ast[id]==='connected').map(id=>({role:'guest',name:names[id]||'Guest'}))]});
+const view=()=>({t:'state',queue:S.queue,cur:S.cur,playing:S.playing,votes:S.votes.length,set:S.set,audio:!!stream,online:[{role:'host',name:hostName||'Host'},...Object.keys(pcs).filter(id=>ast[id]==='connected').map(id=>({role:'guest',name:names[id]||'Guest'}))]});
 function push(){V=view();Object.values(conns).forEach(c=>c.open&&c.send(V));draw()}
 
 async function onMsg(id,m,reply){
   const s=S.set,host=id=='host';
   if(!host&&m.t!='hello'&&!names[id])return;
-  if(m.t=='hello'){names[id]=String(m.name||'Guest').slice(0,20);if(stream)call(id);push()}
-  else if(m.t=='answer'){const pc=pcs[id];if(pc){await pc.setRemoteDescription({type:'answer',sdp:m.sdp});flush(pc)}}
-  else if(m.t=='ice'){if(pcs[id])addIce(pcs[id],m.c)}
+  if(m.t=='hello'){
+    const name=String(m.name||'Guest').slice(0,20);
+    const clientId=String(m.clientId||'').slice(0,80);
+    // If a second tab from the same browser slips past the browser lock, keep only its newest session.
+    if(clientId){
+      const previous=clientPeers[clientId];
+      if(previous&&previous!==id){
+        try{conns[previous]?.send({t:'replaced'});}catch(_){}
+        drop(previous);
+      }
+      clientPeers[clientId]=id;
+      clientIds[id]=clientId;
+    }
+    names[id]=name;
+    // Hello is idempotent: never renegotiate audio if this guest already has a viable PC.
+    if(stream&&(!pcs[id]||['failed','closed'].includes(pcs[id].connectionState)||pcs[id]._ahrfCanRestart))
+      call(id,{force:!!pcs[id]?._ahrfCanRestart}).catch(e=>warn('Audio connection failed: '+e.message));
+    push();
+  }
+  else if(m.t=='answer'){
+    const pc=pcs[id];
+    if(pc&&m.sid===pc._ahrfSid&&pc.signalingState==='have-local-offer'){
+      try{await pc.setRemoteDescription({type:'answer',sdp:m.sdp});flush(pc);}
+      catch(e){warn('Audio negotiation failed: '+e.message);}
+    }
+  }
+  else if(m.t=='ice'){
+    const pc=pcs[id];
+    if(pc&&m.sid===pc._ahrfSid)addIce(pc,m.c);
+  }
+  else if(m.t==='audio-stats'){
+    handleGuestAudioStats(id,m);
+  }
+  else if(m.t==='audio-failed'||m.t==='audio-retry'){
+    // These messages explicitly request media recovery; they are not room re-logins.
+    call(id,{force:true}).catch(e=>warn('Audio recovery failed: '+e.message));
+  }
   else if(m.t=='search'){
     try{const r=await api('/search?type=track&limit=10&q='+encodeURIComponent(String(m.q).slice(0,100)));
       reply({t:'res',r:r.tracks.items.map(x=>({uri:x.uri,name:x.name,artists:x.artists.map(a=>a.name).join(', '),img:x.album.images.slice(-1)[0]?.url||'',albumUri:x.album.uri||''}))})}
@@ -379,20 +414,153 @@ function letSleep(){try{wl&&wl.release()}catch(e){}wl=null}
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState=='visible'&&isHost&&stream)keepAwake()});
 
 /* ---------- Host: audio relay (WebRTC, signalled over the data channel) ---------- */
-const ICE={iceServers:[{urls:'stun:stun.l.google.com:19302'}]},pcs={},ast={};
+const ICE={iceServers:[{urls:'stun:stun.l.google.com:19302'}]},pcs={},ast={},audioSenders={},audioCallLocks={},audioAdaptive={};
 const flush=pc=>(pc._p||[]).splice(0).forEach(c=>pc.addIceCandidate(c).catch(()=>{}));
 const addIce=(pc,c)=>pc.remoteDescription?pc.addIceCandidate(c).catch(()=>{}):(pc._p=pc._p||[]).push(c);
-async function call(id){
-  if(!stream||!conns[id])return;
-  pcs[id]?.close();
-  const pc=pcs[id]=new RTCPeerConnection(ICE);
-  pc.addTrack(musicDest.stream.getAudioTracks()[0],musicDest.stream);
-  if(micDest)pc.addTrack(micDest.stream.getAudioTracks()[0],micDest.stream);
-  pc.onicecandidate=e=>e.candidate&&conns[id]?.send({t:'ice',c:e.candidate.toJSON()});
-  pc.onconnectionstatechange=()=>{if(pcs[id]!==pc)return;ast[id]=pc.connectionState;push()};
-  const o=await pc.createOffer();
-  await pc.setLocalDescription({type:'offer',sdp:o.sdp.replace('useinbandfec=1','useinbandfec=1;stereo=1;sprop-stereo=1')});
-  conns[id]?.send({t:'offer',sdp:pc.localDescription.sdp,mic:micDest?.stream.id});
+
+async function setSenderBitrate(sender,bps){
+  if(!sender||typeof sender.getParameters!=='function'||typeof sender.setParameters!=='function')return false;
+  try{
+    const params=sender.getParameters();
+    if(!params.encodings||!params.encodings.length)return false;
+    params.encodings[0].maxBitrate=bps;
+    await sender.setParameters(params);
+    return true;
+  }catch(e){
+    spotifyLog('warn','Could not apply per-guest bitrate limit',{bitrate:bps,error:e.message});
+    return false;
+  }
+}
+
+function clearAudioPeerTimers(pc){
+  if(!pc)return;
+  clearTimeout(pc._ahrfDisconnectTimer);
+  clearTimeout(pc._ahrfRestartTimer);
+}
+
+function cleanupAudioPeer(id,expected){
+  const pc=expected||pcs[id]||null;
+  if(pc){
+    if(pcs[id]===pc)delete pcs[id];
+    clearAudioPeerTimers(pc);
+    try{pc.close()}catch(_){}
+    if(audioSenders[id]&&audioSenders[id]===pc._ahrfSender)delete audioSenders[id];
+  }
+  if(!conns[id]){
+    delete ast[id];
+    if(clientIds[id]&&clientPeers[clientIds[id]]===id)delete clientPeers[clientIds[id]];
+    delete clientIds[id];
+    delete names[id];
+  }else if(pc)ast[id]='closed';
+  delete audioAdaptive[id];
+  push();
+}
+
+async function call(id,{force=false}={}){
+  if(!stream||!conns[id]?.open||!mixDest)return;
+  if(audioCallLocks[id])return audioCallLocks[id];
+  const existing=pcs[id];
+  if(existing&&!force){
+    // Retain a viable PC; only replace a disconnected one after its recovery grace period expires.
+    const expiredDisconnect=existing.connectionState==='disconnected'&&existing._ahrfCanRestart;
+    if(!['failed','closed'].includes(existing.connectionState)&&!expiredDisconnect)return;
+  }
+  const task=(async()=>{
+    if(existing)cleanupAudioPeer(id,existing);
+    const outputTrack=mixDest.stream.getAudioTracks()[0];
+    if(!outputTrack||outputTrack.readyState==='ended')throw new Error('Combined audio output is not available yet.');
+    const pc=pcs[id]=new RTCPeerConnection(ICE);
+    const sid=rnd(12);
+    pc._ahrfSid=sid;
+    pc._ahrfCanRestart=false;
+    const sender=pc.addTrack(outputTrack,mixDest.stream);
+    pc._ahrfSender=sender;
+    audioSenders[id]=sender;
+    audioAdaptive[id]={bitrate:BITRATE,badReports:0,goodReports:0,lastChange:Date.now()};
+    // Explicit 96 kbps ceiling per guest; unsupported browsers continue at their negotiated rate.
+    const bitrateSetBeforeOffer=await setSenderBitrate(sender,BITRATE);
+    if(pcs[id]!==pc)return;
+    if(!conns[id]?.open){cleanupAudioPeer(id,pc);return;}
+    pc._ahrfOfferSent=false;
+    pc._ahrfPendingIce=[];
+    pc.onicecandidate=e=>{
+      if(!e.candidate||pcs[id]!==pc)return;
+      if(!pc._ahrfOfferSent){pc._ahrfPendingIce.push(e.candidate.toJSON());return;}
+      if(conns[id]?.open)conns[id].send({t:'ice',sid,c:e.candidate.toJSON()});
+    };
+    pc.onconnectionstatechange=()=>{
+      if(pcs[id]!==pc)return;
+      const state=pc.connectionState;
+      ast[id]=state;
+      if(state==='connected'){
+        pc._ahrfCanRestart=false;
+        clearTimeout(pc._ahrfDisconnectTimer);
+        clearTimeout(pc._ahrfRestartTimer);
+      }else if(state==='disconnected'){
+        clearTimeout(pc._ahrfDisconnectTimer);
+        // Allow ICE to recover before replacing a transiently interrupted connection.
+        pc._ahrfDisconnectTimer=setTimeout(()=>{
+          if(pcs[id]===pc&&pc.connectionState==='disconnected'){
+            pc._ahrfCanRestart=true;
+            if(conns[id]?.open)call(id,{force:true}).catch(e=>warn('Audio recovery failed: '+e.message));
+          }
+        },12000);
+      }else if(state==='failed'){
+        clearTimeout(pc._ahrfRestartTimer);
+        pc._ahrfRestartTimer=setTimeout(()=>{
+          if(pcs[id]===pc&&pc.connectionState==='failed'&&conns[id]?.open)
+            call(id,{force:true}).catch(e=>warn('Audio recovery failed: '+e.message));
+        },2500);
+      }else if(state==='closed'){
+        if(pcs[id]===pc)cleanupAudioPeer(id,pc);
+        return;
+      }
+      push();
+    };
+    const offer=await pc.createOffer();
+    await pc.setLocalDescription({type:'offer',sdp:offer.sdp.replace('useinbandfec=1','useinbandfec=1;stereo=1;sprop-stereo=1')});
+    if(pcs[id]!==pc)return;
+    if(!bitrateSetBeforeOffer)await setSenderBitrate(sender,BITRATE);
+    if(!conns[id]?.open){cleanupAudioPeer(id,pc);return;}
+    conns[id].send({t:'offer',sid,sdp:pc.localDescription.sdp});
+    pc._ahrfOfferSent=true;
+    for(const candidate of pc._ahrfPendingIce.splice(0)){
+      if(pcs[id]===pc&&conns[id]?.open)conns[id].send({t:'ice',sid,c:candidate});
+    }
+  })().catch(e=>{
+    const failedPc=pcs[id];
+    if(failedPc&&failedPc._ahrfSid===sid)cleanupAudioPeer(id,failedPc);
+    throw e;
+  });
+  audioCallLocks[id]=task;
+  try{return await task;}finally{if(audioCallLocks[id]===task)delete audioCallLocks[id];}
+}
+
+function handleGuestAudioStats(id,message){
+  const pc=pcs[id];
+  if(!pc||message.sid!==pc._ahrfSid||!audioSenders[id])return;
+  const m=message.metrics||{};
+  const hasLoss=Number.isFinite(m.lossPct),hasJitter=Number.isFinite(m.jitterMs),hasConceal=Number.isFinite(m.concealPct);
+  if(!hasLoss&&!hasJitter&&!hasConceal)return;
+  const state=audioAdaptive[id]||(audioAdaptive[id]={bitrate:BITRATE,badReports:0,goodReports:0,lastChange:Date.now()});
+  const bad=(hasLoss&&m.lossPct>0.03)||(hasJitter&&m.jitterMs>50)||(hasConceal&&m.concealPct>0.02);
+  const good=(hasLoss&&m.lossPct<0.01)&&(!hasJitter||m.jitterMs<30)&&(!hasConceal||m.concealPct<0.005);
+  if(bad){state.badReports++;state.goodReports=0;}
+  else if(good){state.goodReports++;state.badReports=0;}
+  else{state.badReports=0;state.goodReports=0;}
+  const age=Date.now()-state.lastChange;
+  if(state.changing)return;
+  if(state.bitrate===BITRATE&&state.badReports>=3&&age>12000){
+    state.changing=true;
+    setSenderBitrate(audioSenders[id],BITRATE_LOW).then(ok=>{
+      if(ok&&pcs[id]===pc){state.bitrate=BITRATE_LOW;state.lastChange=Date.now();state.badReports=0;}
+    }).finally(()=>{state.changing=false;});
+  }else if(state.bitrate===BITRATE_LOW&&state.goodReports>=6&&age>25000){
+    state.changing=true;
+    setSenderBitrate(audioSenders[id],BITRATE).then(ok=>{
+      if(ok&&pcs[id]===pc){state.bitrate=BITRATE;state.lastChange=Date.now();state.goodReports=0;}
+    }).finally(()=>{state.changing=false;});
+  }
 }
 async function share(){
   if(!navigator.mediaDevices?.getDisplayMedia)return say('This browser can’t share screen audio (Chrome on Android and iOS don’t support it). Host from a computer with Chrome or Edge.');
@@ -411,7 +579,7 @@ async function share(){
       :k=='browser'?'That tab has no audio to share. Tick “Also share tab audio”, or share the entire screen instead.'
       :'Single windows can’t carry audio. Share the entire screen and tick “Share system audio”.')}
   say('');stream=d;buildMusic(d);
-  d.getAudioTracks()[0].onended=()=>{spotifyLog('info','Shared audio track ended');stream=null;try{musicSrc.disconnect()}catch(_){}Object.values(pcs).forEach(p=>p.close());letSleep();$('#shst').textContent='Stopped';draw()};
+  d.getAudioTracks()[0].onended=()=>{spotifyLog('info','Shared audio track ended');stream=null;try{musicSrc.disconnect()}catch(_){}Object.keys(pcs).forEach(id=>cleanupAudioPeer(id,pcs[id]));letSleep();$('#shst').textContent='Stopped';draw()};
   // Capture selection should not change Spotify's active Connect target; record it immediately after sharing.
   keepAwake();meter(d);Object.keys(conns).forEach(id=>call(id));draw();
 }
@@ -428,80 +596,313 @@ function meter(d){
 }
 
 /* ---------- Host: networking ---------- */
-function drop(id){pcs[id]?.close();delete pcs[id];delete ast[id];delete conns[id];delete names[id];push()}
+function drop(id){
+  const c=conns[id];
+  if(c){try{c.close()}catch(_){}}
+  delete conns[id];
+  cleanupAudioPeer(id,pcs[id]);
+  delete ast[id];delete names[id];
+  if(clientIds[id]&&clientPeers[clientIds[id]]===id)delete clientPeers[clientIds[id]];
+  delete clientIds[id];
+  push();
+}
 function startHost(){
   peer=new Peer('hj-'+LS.room);
   peer.on('error',e=>{if(e.type=='unavailable-id'){say('Reconnecting room…');setTimeout(()=>{peer.destroy();startHost()},3000)}else say('Network problem: '+e.type)});
   peer.on('open',()=>say(''));
   peer.on('connection',c=>{
-    const old=conns[c.peer];conns[c.peer]=c;if(old&&old!==c)old.close();
-    c.on('data',m=>onMsg(c.peer,m,r=>c.send(r)));
-    /* queue entries are kept on purpose: they belong to the name, not the connection */
-    c.on('close',()=>{if(conns[c.peer]===c)drop(c.peer)});
+    const old=conns[c.peer];
+    conns[c.peer]=c;
+    if(old&&old!==c)old.close();
+    c.on('data',m=>onMsg(c.peer,m,r=>{if(c.open)c.send(r)}));
+    // A signalling/data-channel close does not automatically destroy a healthy audio PC.
+    c.on('close',()=>{
+      if(conns[c.peer]!==c)return;
+      delete conns[c.peer];
+      const pc=pcs[c.peer];
+      if(!pc||['new','connecting','closed','failed'].includes(pc.connectionState))cleanupAudioPeer(c.peer,pc);
+      push();
+    });
+    c.on('error',()=>{
+      if(conns[c.peer]===c){delete conns[c.peer];push();}
+    });
   });
 }
 
-/* ---------- Guest ---------- */
-let kicked=false,rt=null;
-const later=ms=>{clearTimeout(rt);rt=setTimeout(retry,ms)};
+/* ---------- Guest: single-flight connection lifecycle ---------- */
+let kicked=false,guestState='idle',guestRetryTimer=null,guestOpenTimer=null,guestStableTimer=null;
+let reconnectAttempts=0,peerReconnectPending=false,guestAttemptId=0,guestRoomLockRelease=null;
+const reconnectDelays=[1500,3000,6000,12000,20000];
+function clearGuestTimers(){
+  clearTimeout(guestRetryTimer);guestRetryTimer=null;
+  clearTimeout(guestOpenTimer);guestOpenTimer=null;
+  clearTimeout(guestStableTimer);guestStableTimer=null;
+}
+function releaseGuestRoomLock(){
+  if(guestRoomLockRelease){const release=guestRoomLockRelease;guestRoomLockRelease=null;release();}
+}
+async function acquireGuestRoomLock(){
+  if(!navigator.locks?.request)return true;
+  return new Promise(resolve=>{
+    let settled=false;
+    navigator.locks.request('ahrf-room-'+roomId,{mode:'exclusive',ifAvailable:true},async lock=>{
+      if(!lock){if(!settled){settled=true;resolve(false);}return;}
+      const holdLock=new Promise(release=>{guestRoomLockRelease=release;});
+      if(!settled){settled=true;resolve(true);}
+      await holdLock;
+    }).catch(()=>{if(!settled){settled=true;resolve(true);}});
+  });
+}
+window.addEventListener('pagehide',releaseGuestRoomLock);
+
+function scheduleGuestReconnect(reason='connection lost'){
+  if(kicked||!peer||peer.destroyed)return;
+  if(conn&&(conn.open||guestState==='connecting'))return;
+  if(guestRetryTimer)return;
+  const base=reconnectDelays[Math.min(reconnectAttempts,reconnectDelays.length-1)];
+  reconnectAttempts++;
+  const delay=Math.round(base*(0.85+Math.random()*0.30));
+  say(reason+' Reconnecting in '+(delay/1000).toFixed(1)+'s…');
+  guestRetryTimer=setTimeout(()=>{
+    guestRetryTimer=null;
+    if(kicked||!peer||peer.destroyed)return;
+    if(peer.disconnected){
+      if(!peerReconnectPending){
+        peerReconnectPending=true;
+        try{peer.reconnect();}catch(e){peerReconnectPending=false;scheduleGuestReconnect('Signalling reconnect failed.');}
+      }
+      return;
+    }
+    if(!peer.open){scheduleGuestReconnect('Waiting for room signalling…');return;}
+    connect();
+  },delay);
+}
+
 function connect(){
-  const c=conn=peer.connect('hj-'+roomId,{reliable:true,serialization:'json'});
-  c.on('open',()=>{say('');c.send({t:'hello',name:LS.gname||'Guest'})});
-  c.on('data',m=>m.t=='offer'||m.t=='ice'?rtc(m):got(m));
-  c.on('close',()=>{if(c!==conn||kicked)return;V={...V,online:[]};draw();say('Connection lost. Reconnecting…');later(3000)});
+  if(kicked||!peer||peer.destroyed||peer.disconnected||!peer.open)return;
+  // Never start a second DataConnection while one is opening or usable.
+  if(guestState==='connecting'||(conn&&conn.open))return;
+  if(conn){try{conn.close()}catch(_){}conn=null;}
+  guestState='connecting';
+  const attempt=++guestAttemptId;
+  let c;
+  try{c=peer.connect('hj-'+roomId,{reliable:true,serialization:'json'});}
+  catch(e){guestState='idle';scheduleGuestReconnect('Could not create room connection.');return;}
+  conn=c;
+  guestOpenTimer=setTimeout(()=>{
+    if(conn===c&&guestState==='connecting'){
+      say('Room connection timed out.');
+      try{c.close()}catch(_){}
+    }
+  },15000);
+  c.on('open',()=>{
+    if(conn!==c||attempt!==guestAttemptId||kicked){try{c.close()}catch(_){}return;}
+    clearTimeout(guestOpenTimer);guestOpenTimer=null;
+    guestState='connected';say('');
+    try{
+      c.send({t:'hello',name:LS.gname||'Guest',clientId:LS.clientId});
+      if(gpc&&['failed','closed'].includes(gpc.connectionState))c.send({t:'audio-failed',sid:gpc._ahrfSid});
+    }catch(e){try{c.close()}catch(_){}return;}
+    clearTimeout(guestStableTimer);
+    guestStableTimer=setTimeout(()=>{if(conn===c&&c.open&&guestState==='connected')reconnectAttempts=0;},20000);
+  });
+  c.on('data',m=>{
+    if(conn!==c)return;
+    if(m.t==='offer'||m.t==='ice')rtc(m).catch(e=>{
+      warn('Audio negotiation error: '+e.message);
+      if(m.t==='offer'&&gpc&&gpc._ahrfSid===m.sid)send({t:'audio-failed',sid:m.sid});
+    });
+    else got(m);
+  });
+  c.on('error',e=>{
+    if(conn!==c)return;
+    const msg=e.type==='peer-unavailable'?'The host isn’t online yet.':'Room connection error.';
+    say(msg);
+    try{c.close()}catch(_){}
+  });
+  c.on('close',()=>{
+    if(conn!==c)return;
+    clearGuestTimers();
+    conn=null;guestState='idle';
+    V={...V,online:[]};draw();
+    if(!kicked)scheduleGuestReconnect('Connection lost.');
+  });
 }
-function retry(){
-  if(kicked||peer.destroyed)return;
-  if(peer.disconnected){peer.reconnect();return later(2000)}
-  if(!peer.open)return later(2000);
-  connect();
+
+function bindGuestPeer(p){
+  p.on('open',()=>{
+    if(peer!==p)return;
+    peerReconnectPending=false;
+    if(!conn||(!conn.open&&guestState!=='connecting'))connect();
+  });
+  p.on('disconnected',()=>{
+    if(peer!==p||kicked)return;
+    // Existing DataConnections and their audio peers can survive signalling disconnection.
+    if(!conn||!conn.open)scheduleGuestReconnect('Room signalling disconnected.');
+  });
+  p.on('error',e=>{
+    if(peer!==p||kicked)return;
+    peerReconnectPending=false;
+    if(e.type==='peer-unavailable')say('The host isn’t online yet.');
+    else say('Network problem: '+e.type);
+    if(p.destroyed){
+      clearGuestTimers();
+      try{conn?.close()}catch(_){}
+      conn=null;guestState='idle';
+      guestRetryTimer=setTimeout(()=>{
+        if(kicked)return;
+        const replacement=new Peer();peer=replacement;peerReconnectPending=false;bindGuestPeer(replacement);
+      },reconnectDelays[Math.min(reconnectAttempts++,reconnectDelays.length-1)]);
+    }else if(!conn||!conn.open)scheduleGuestReconnect('Signalling error.');
+  });
 }
-function joinRoom(){
-  const name=$('#name').value.trim()||'Guest'; LS.gname=name; me='g:'+name;
-  $('#join').hidden=true; $('#room').hidden=false; say('Connecting…');
-  peer=new Peer();
-  peer.once('open',connect);
-  peer.on('error',e=>{if(e.type=='peer-unavailable'){say('The host isn’t online yet. Retrying…');later(4000)}else say('Network problem: '+e.type)});
-  send=m=>conn&&conn.open&&conn.send(m);
+
+async function joinRoom(){
+  const name=$('#name').value.trim()||'Guest'; LS.gname=name; LS.clientId=LS.clientId||rnd(20); me='g:'+name;
+  $('#join').hidden=true; $('#room').hidden=false; say('Checking this room…');
+  const lock=await acquireGuestRoomLock();
+  if(!lock){$('#join').hidden=false;$('#room').hidden=true;say('This room is already joined in another tab in this browser. Use that tab or close it first.');return;}
+  say('Connecting…');
+  peer=new Peer();bindGuestPeer(peer);
+  send=m=>{const c=conn;if(c&&c.open&&guestState==='connected'){try{c.send(m);return true;}catch(_){return false;}}return false;};
 }
 /* keep the stream going when the phone sleeps or another app grabs the audio */
 $('#au').addEventListener('pause',()=>{if(!isHost&&document.hidden)setTimeout(()=>{if(document.hidden)$('#au').play().catch(()=>{})},400)});
 document.addEventListener('visibilitychange',()=>{
-  if(isHost||document.visibilityState!='visible'||!peer)return;
+  if(isHost||document.visibilityState!=='visible')return;
   const au=$('#au');if(au.srcObject&&au.paused)au.play().catch(()=>{});
-  if(!conn||!conn.open)later(300);
-  else if(gpc&&gpc.connectionState!='connected')send({t:'hello',name:LS.gname||'Guest'});
+  // Do not send hello or rebuild audio just because the tab became visible.
+  if((!conn||!conn.open)&&!kicked)scheduleGuestReconnect('Room connection unavailable.');
 });
 
-let gpc;
+let gpc,guestStatsTimer=null,guestStatsPrevious=null,guestStatsBusyFor=null,guestStatsPc=null,guestJitterTarget=JITTER_MS;
+const guestPendingIce={};
+let guestJitterBad=0,guestJitterGood=0,guestAudioRecoveryTimer=null;
+function stopGuestStats(){
+  if(guestStatsTimer){clearInterval(guestStatsTimer);guestStatsTimer=null;}
+  guestStatsPrevious=null;guestStatsBusyFor=null;guestStatsPc=null;
+}
+function applyGuestJitterTarget(receiver,target){
+  const clamped=Math.max(JITTER_BUFFER_MIN,Math.min(JITTER_BUFFER_MAX,target));
+  if(clamped===guestJitterTarget&&receiver._ahrfJitterTarget===clamped)return;
+  guestJitterTarget=clamped;
+  receiver._ahrfJitterTarget=clamped;
+  try{receiver.jitterBufferTarget=clamped;}catch(_){}
+  // Older implementations expose playoutDelayHint in seconds.
+  try{if('playoutDelayHint' in receiver)receiver.playoutDelayHint=clamped/1000;}catch(_){}
+}
+function adaptGuestJitterBuffer(receiver,metrics){
+  const loss=metrics.lossPct,jitter=metrics.jitterMs,conceal=metrics.concealPct;
+  const bad=(Number.isFinite(loss)&&loss>0.02)||(Number.isFinite(jitter)&&jitter>40)||(Number.isFinite(conceal)&&conceal>0.015);
+  const good=(Number.isFinite(loss)&&loss<0.01)&&(!Number.isFinite(jitter)||jitter<25)&&(!Number.isFinite(conceal)||conceal<0.005);
+  if(bad){guestJitterBad++;guestJitterGood=0;}
+  else if(good){guestJitterGood++;guestJitterBad=0;}
+  else{guestJitterBad=0;guestJitterGood=0;}
+  if(guestJitterBad>=2){applyGuestJitterTarget(receiver,guestJitterTarget===JITTER_BUFFER_MIN?JITTER_BUFFER_MID:JITTER_BUFFER_MAX);guestJitterBad=0;}
+  else if(guestJitterGood>=8&&guestJitterTarget>JITTER_BUFFER_MIN){applyGuestJitterTarget(receiver,JITTER_BUFFER_MIN);guestJitterGood=0;}
+}
+async function collectAndSendGuestStats(pc){
+  const sid=pc?._ahrfSid;
+  if(!sid||guestStatsBusyFor===sid||pc!==gpc||!pc._ahrfReceiver||pc.connectionState==='closed')return;
+  guestStatsBusyFor=sid;
+  try{
+    const report=await pc.getStats();
+    if(pc!==gpc)return;
+    const inbound=Array.from(report.values()).find(x=>x.type==='inbound-rtp'&&(x.kind==='audio'||x.mediaType==='audio'));
+    if(!inbound)return;
+    const previous=guestStatsPrevious;
+    const deltaReceived=previous?Math.max(0,(inbound.packetsReceived||0)-previous.packetsReceived):0;
+    const deltaLost=previous?Math.max(0,(inbound.packetsLost||0)-previous.packetsLost):0;
+    const deltaConcealed=previous?Math.max(0,(inbound.concealedSamples||0)-previous.concealedSamples):0;
+    const deltaSamples=previous?Math.max(0,(inbound.totalSamplesReceived||0)-previous.totalSamplesReceived):0;
+    const lossPct=previous&&deltaReceived+deltaLost>0?deltaLost/(deltaReceived+deltaLost):null;
+    const concealPct=previous&&deltaSamples>0?deltaConcealed/deltaSamples:null;
+    const jitterMs=Number.isFinite(inbound.jitter)?inbound.jitter*1000:null;
+    guestStatsPrevious={packetsReceived:inbound.packetsReceived||0,packetsLost:inbound.packetsLost||0,
+      concealedSamples:inbound.concealedSamples||0,totalSamplesReceived:inbound.totalSamplesReceived||0};
+    const metrics={lossPct,jitterMs,concealPct};
+    adaptGuestJitterBuffer(pc._ahrfReceiver,metrics);
+    send({t:'audio-stats',sid:pc._ahrfSid,metrics});
+  }catch(_){}
+  finally{if(guestStatsBusyFor===sid)guestStatsBusyFor=null;}
+}
+function startGuestStats(pc){
+  if(guestStatsPc===pc&&guestStatsTimer)return;
+  stopGuestStats();
+  guestStatsPc=pc;
+  guestStatsTimer=setInterval(()=>collectAndSendGuestStats(pc),5000);
+  collectAndSendGuestStats(pc);
+}
 async function rtc(m){
   const gs=t=>$('#gst').textContent=t;
-  if(m.t=='ice')return gpc&&addIce(gpc,m.c);
-  gpc?.close();
+  if(m.t==='ice'){
+    if(gpc&&m.sid===gpc._ahrfSid)addIce(gpc,m.c);
+    else if(m.sid){
+      const list=guestPendingIce[m.sid]||(guestPendingIce[m.sid]=[]);
+      if(list.length<64)list.push(m.c);
+    }
+    return;
+  }
+  if(m.t!=='offer'||!m.sid||!m.sdp)return;
+  if(gpc&&gpc._ahrfSid===m.sid&&gpc.connectionState!=='failed'&&gpc.connectionState!=='closed')return;
+  if(gpc){clearAudioPeerTimers(gpc);try{gpc.close()}catch(_){};}
+  stopGuestStats();clearTimeout(guestAudioRecoveryTimer);guestAudioRecoveryTimer=null;
+  guestJitterTarget=JITTER_MS;guestJitterBad=0;guestJitterGood=0;
   const pc=gpc=new RTCPeerConnection(ICE);
-  pc.onicecandidate=e=>e.candidate&&send({t:'ice',c:e.candidate.toJSON()});
+  pc._ahrfSid=m.sid;
+  pc.onicecandidate=e=>{if(e.candidate&&pc===gpc)send({t:'ice',sid:pc._ahrfSid,c:e.candidate.toJSON()});};
   const hm=()=>new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});
-  pc.onconnectionstatechange=()=>{const s=pc.connectionState;
-    gs(s=='connected'?'Live ✓':s=='failed'?'Audio dropped at '+hm()+'. Reconnecting…':s=='disconnected'?'Audio interrupted at '+hm()+'…':'Connecting audio…');
-    if(s=='failed')setTimeout(()=>{if(pc===gpc)send({t:'hello',name:LS.gname||'Guest'})},1500)};
-  pc.ontrack=e=>{
-    if(e.streams[0]&&e.streams[0].id===m.mic){const mi=$('#mic');mi.srcObject=new MediaStream([e.track]);mi.play().catch(()=>{});return}
-    try{e.receiver.jitterBufferTarget=JITTER_MS}catch(_){}
-    try{e.receiver.playoutDelayHint=JITTER_MS/1000}catch(_){}
-    const au=$('#au');au.srcObject=new MediaStream([e.track]);au.play().catch(()=>gs('Press ▶ to start the audio'));
+  pc.onconnectionstatechange=()=>{
+    if(pc!==gpc)return;
+    const state=pc.connectionState;
+    gs(state==='connected'?'Live ✓':state==='failed'?'Audio connection failed. Recovering…':state==='disconnected'?'Audio interrupted at '+hm()+'…':'Connecting audio…');
+    if(state==='connected'){
+      clearTimeout(guestAudioRecoveryTimer);guestAudioRecoveryTimer=null;
+      startGuestStats(pc);
+    }else if(state==='disconnected'){
+      clearTimeout(guestAudioRecoveryTimer);
+      // Let ICE recover before requesting a fresh media negotiation.
+      guestAudioRecoveryTimer=setTimeout(()=>{
+        if(pc===gpc&&pc.connectionState==='disconnected')send({t:'audio-failed',sid:pc._ahrfSid});
+      },12000);
+    }else if(state==='failed'){
+      clearTimeout(guestAudioRecoveryTimer);
+      guestAudioRecoveryTimer=setTimeout(()=>{
+        if(pc===gpc&&pc.connectionState==='failed')send({t:'audio-failed',sid:pc._ahrfSid});
+      },2500);
+    }
   };
-  await pc.setRemoteDescription({type:'offer',sdp:m.sdp});flush(pc);
-  const a=await pc.createAnswer();
-  /* the receiver's fmtp tells the host how much bitrate to send */
-  await pc.setLocalDescription({type:'answer',sdp:a.sdp.replace('useinbandfec=1','useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate='+BITRATE)});
-  send({t:'answer',sdp:pc.localDescription.sdp});
+  pc.ontrack=e=>{
+    if(pc!==gpc)return;
+    pc._ahrfReceiver=e.receiver;
+    try{applyGuestJitterTarget(e.receiver,JITTER_MS);}catch(_){}
+    const au=$('#au');
+    const incoming=e.streams&&e.streams[0]?e.streams[0]:new MediaStream([e.track]);
+    if(au.srcObject!==incoming)au.srcObject=incoming;
+    au.play().catch(()=>gs('Press ▶ to start the audio'));
+    startGuestStats(pc);
+  };
+  await pc.setRemoteDescription({type:'offer',sdp:m.sdp});
+  if(pc!==gpc)return;
+  const earlyIce=guestPendingIce[m.sid]||[];
+  delete guestPendingIce[m.sid];
+  for(const candidate of earlyIce)addIce(pc,candidate);
+  for(const key of Object.keys(guestPendingIce))if(key!==m.sid)delete guestPendingIce[key];
+  flush(pc);
+  const answer=await pc.createAnswer();
+  await pc.setLocalDescription({type:'answer',sdp:answer.sdp.replace('useinbandfec=1','useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate='+BITRATE)});
+  if(pc===gpc)send({t:'answer',sid:pc._ahrfSid,sdp:pc.localDescription.sdp});
 }
 
 /* ---------- UI ---------- */
 function got(m){
   if(m.t=='state'){V=m;draw()}
   else if(m.t=='res'){R=m.r;drawRes()}
-  else if(m.t=='kick'){kicked=true;clearTimeout(rt);gpc?.close();say('You were removed by the host.')}
+  else if(m.t=='kick'||m.t=='replaced'){
+    kicked=true;clearGuestTimers();stopGuestStats();clearTimeout(guestAudioRecoveryTimer);
+    try{conn?.close()}catch(_){};gpc?.close();releaseGuestRoomLock();
+    say(m.t==='kick'?'You were removed by the host.':'This guest session was replaced by another tab.');
+  }
   else if(m.t=='err'){warn(m.m);V={...V,queue:V.queue.filter(q=>!q.tmp)};draw();R.forEach(r=>r.added=false);drawRes()}
 }
 function drawRes(){
@@ -540,7 +941,7 @@ document.addEventListener('click',async e=>{
   else if(a=='copy'){await navigator.clipboard.writeText($('#inv').value);b.textContent='Copied'}
   else if(a=='newroom'){LS.room=rnd(12);location.reload()}
   else if(a=='share')share();
-  else if(a=='reaudio')send({t:'hello',name:LS.gname||'Guest'});
+  else if(a=='reaudio')send({t:'audio-retry'});
   else if(a=='pp'){await spotifyCommand('/me/player/'+(S.playing?'pause':'play'),'PUT');setTimeout(()=>poll(),700)}
   else if(a=='start'){
     const n=S.queue.find(q=>q.ok);
@@ -565,9 +966,9 @@ for(const [k,f] of [['s-add',x=>S.set.canAdd=x.checked],['s-appr',x=>S.set.appro
   $('#'+k).addEventListener('change',e=>{f(e.target);push()});
 
 /* ---------- Host: mixing (music + voice + radio moderator styles) ---------- */
-let AC=null,musicSrc,musicG,musicDest;
+let AC=null,musicSrc,musicG,mixDest,mixMaster,mixLimiter;
 let micSrc,micHP,micLow,micBody,micPresence,micComp,micAnalyser,micAutoGain,micG;
-let micDry,micConvolver,micWet,micBus,micLimiter,micDest,talking=false;
+let micDry,micConvolver,micWet,micBus,micLimiter,talking=false;
 let micAgcTimer=null,micMeterData=null;
 const MIC_AGC_TARGET=.16;       // target post-compressor voice RMS, roughly -16 dBFS
 const MIC_AGC_MIN=1.5;           // always give the microphone some makeup gain
@@ -642,12 +1043,28 @@ $('#voiceStyleSwitch').addEventListener('click',e=>{
 });
 applyVoiceStyle(activeVoiceStyle);
 
+function ensureCombinedOutput(){
+  const ac=ctx();
+  if(!mixDest){
+    mixDest=ac.createMediaStreamDestination();
+    mixMaster=ac.createGain();mixMaster.gain.value=.9;
+    mixLimiter=ac.createDynamicsCompressor();
+    mixLimiter.threshold.value=-2;mixLimiter.knee.value=0;mixLimiter.ratio.value=20;
+    mixLimiter.attack.value=.003;mixLimiter.release.value=.12;
+    mixMaster.connect(mixLimiter);mixLimiter.connect(mixDest);
+    const track=mixDest.stream.getAudioTracks()[0];
+    if(track)track.contentHint='music';
+  }
+  return mixMaster;
+}
 function buildMusic(d){
-  const ac=ctx();try{musicSrc?.disconnect()}catch(_){}
+  const ac=ctx();
+  ensureCombinedOutput();
+  try{musicSrc?.disconnect()}catch(_){}
   musicSrc=ac.createMediaStreamSource(new MediaStream(d.getAudioTracks()));
-  musicG=musicG||ac.createGain();musicDest=musicDest||ac.createMediaStreamDestination();
-  musicSrc.connect(musicG);musicG.connect(musicDest);
-  musicDest.stream.getAudioTracks()[0].contentHint='music';mix();
+  musicG=musicG||ac.createGain();
+  musicSrc.connect(musicG);musicG.connect(mixMaster);
+  mix();
 }
 
 /*
@@ -702,6 +1119,7 @@ async function micOn(){
   micT.enabled=false;
   micT.contentHint='speech';
   const ac=ctx();
+  ensureCombinedOutput();
   micSrc=ac.createMediaStreamSource(micS);
 
   // Voice EQ: rumble cut, preset warmth/body/presence, then speech compression.
@@ -746,8 +1164,6 @@ async function micOn(){
   micLimiter.ratio.value=20;
   micLimiter.attack.value=.003;
   micLimiter.release.value=.12;
-  micDest=ac.createMediaStreamDestination();
-  micDest.stream.getAudioTracks()[0].contentHint='speech';
 
   micSrc.connect(micHP);
   micHP.connect(micLow);
@@ -763,12 +1179,13 @@ async function micOn(){
   micConvolver.connect(micWet);
   micWet.connect(micBus);
   micBus.connect(micLimiter);
-  micLimiter.connect(micDest);
+  micLimiter.connect(mixMaster);
 
   applyVoiceStyle(activeVoiceStyle);
   startMicAutoGain();
   ptt.textContent='Hold to talk (or hold Space)';
-  if(stream)Object.keys(conns).forEach(id=>call(id));
+  // The combined output track already exists; connecting the mic does not renegotiate guests.
+  if(stream)say('Microphone ready. Hold the talk button to speak.');
   else say('Talk button ready. Start sharing audio so guests can hear you.');
 }
 function talk(on){
@@ -785,6 +1202,12 @@ ptt.addEventListener('pointerdown',e=>{e.preventDefault();if(!micT)return micOn(
 ['pointerup','pointercancel','lostpointercapture'].forEach(ev=>ptt.addEventListener(ev,()=>talk(false)));
 addEventListener('keydown',e=>{if(isHost&&micT&&e.code=='Space'&&!/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName)){e.preventDefault();if(!e.repeat)talk(true)}});
 addEventListener('keyup',e=>{if(isHost&&micT&&e.code=='Space'){e.preventDefault();talk(false)}});
+
+window.addEventListener('beforeunload',()=>{
+  clearGuestTimers();stopGuestStats();clearTimeout(guestAudioRecoveryTimer);
+  if(micAgcTimer)clearInterval(micAgcTimer);
+  releaseGuestRoomLock();
+});
 
 /* ---------- Boot ---------- */
 (async()=>{
