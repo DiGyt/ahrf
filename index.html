@@ -2,12 +2,20 @@
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>A.H.R.F.</title>
 <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Anton&family=Lobster&display=swap">
 <style>
+@font-face{font-family:"Cool Jazz";src:local("Cool Jazz"),local("CoolJazz"),local("Cooljazz"),url("cooljazz.woff2") format("woff2"),url("cooljazz.ttf") format("truetype")}
 :root{--bg:#1c1233;--card:#2a1d49;--in:#3a2a60;--fg:#fbf3e8;--mut:#b4a6d4;--ac:#ff8a3d}
 *{box-sizing:border-box}
-body{margin:0;font:16px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;background:var(--bg);color:var(--fg)}
+body{margin:0;min-height:100vh;font:16px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;background:var(--bg) url(backdrop.jpg) 0 0/256px 256px repeat;color:var(--fg)}
+body::before{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;background:linear-gradient(160deg,rgba(58,42,96,.80),rgba(28,18,51,.92) 70%,rgba(255,138,61,.14))}
 main{max-width:620px;margin:0 auto;padding:18px 16px 60px}
-h1{font:800 2.2rem/1 Georgia,serif;letter-spacing:-.02em;margin:.3em 0 .6em}
+h1{display:flex;align-items:center;gap:.2em;font:400 2.4rem/1 Georgia,serif;margin:.3em 0 .6em}
+.h-a{color:#000;text-shadow:0 0 8px rgba(255,255,255,.45)}
+.h-hr{font-family:Impact,Anton,"Arial Narrow",sans-serif;font-weight:400;letter-spacing:.08em;color:#fff;-webkit-text-stroke:4px #000;paint-order:stroke fill}
+.h-f{font-family:"Cool Jazz","Lobster",cursive;font-size:1.2em;color:#FF3636}
+.by{color:var(--ac)}
 h2{font-size:1.05rem;margin:1.6em 0 .4em}
 section,.card{background:var(--card);border-radius:12px;padding:14px;margin:10px 0}
 button{background:var(--ac);color:#2a1200;border:0;font:inherit;font-weight:700;padding:9px 14px;border-radius:8px;cursor:pointer}
@@ -32,7 +40,7 @@ body.guest .ho,body.host .go{display:none}
 #msg:not(:empty){position:sticky;top:8px;z-index:9;background:var(--in);border-radius:8px;padding:8px 12px;box-shadow:0 4px 14px rgba(0,0,0,.4)}
 </style></head>
 <body><main>
-<h1>A.H.R.F.</h1>
+<h1 aria-label="A.H.R.F."><span class="h-a" aria-hidden="true">Ⓐ</span><span class="h-hr" aria-hidden="true">HR</span><span class="h-f" aria-hidden="true">F</span></h1>
 <div id="msg"></div>
 
 <section id="login" hidden>
@@ -51,7 +59,8 @@ body.guest .ho,body.host .go{display:none}
 
 <div id="room" hidden>
   <div class="card ho"><b>Invite link</b>
-    <div class="row" style="margin-top:6px"><input id="inv" readonly style="flex:1"><button data-a="copy">Copy</button><button class="g" data-a="newroom">New room</button></div></div>
+    <div class="row" style="margin-top:6px"><input id="inv" readonly style="flex:1"><button data-a="copy">Copy</button><button class="g" data-a="newroom">New room</button></div>
+    <div class="row" style="margin-top:8px"><small style="flex:none">Your name</small><input id="hname" maxlength="20" placeholder="Host" style="flex:1"></div></div>
   <div class="card ho"><b style="white-space:normal">Audio for guests</b>
     <p style="margin:.4em 0"><small style="white-space:normal">Use Chrome or Edge on a computer. Windows: Share → Entire screen → tick “Share system audio”. Mac: needs Chrome 141+ on macOS 14.2+. A single browser tab may give silence. The microphone is only used for the talk button, never for music.</small></p>
     <div class="row"><button data-a="share">Share screen or tab</button></div>
@@ -117,6 +126,7 @@ async function api(path,method='GET',body){
 
 /* ---------- Host: state, rules, messages ---------- */
 const S={queue:[],cur:null,playing:false,votes:[],set:V.set};
+let hostName=LS.hname||'Host';
 const names={},conns={};let stream=null,sentFor=null,inSq=null; /* inSq = track we already put into Spotify's own queue */
 /* A guest is identified by the name they joined with, so songs survive leaving and rejoining */
 const key=id=>id=='host'?'host':'g:'+names[id];
@@ -139,7 +149,7 @@ async function onMsg(id,m,reply){
     if(!host&&S.queue.filter(q=>q.by==key(id)).length>=s.maxPer)return reply({t:'err',m:`Only ${s.maxPer} song${s.maxPer==1?'':'s'} allowed in the queue per person. Wait until one has played, or remove one.`});
     if(S.queue.some(q=>q.uri==t.uri))return reply({t:'err',m:'That song is already queued.'});
     S.queue.push({id:t.uri.slice(14),uri:t.uri,name:String(t.name).slice(0,120),artists:String(t.artists).slice(0,120),
-      img:/^https:\/\/i\.scdn\.co\//.test(t.img)?t.img:'',by:key(id),who:host?'Host':names[id],ok:host||!s.approval});
+      img:/^https:\/\/i\.scdn\.co\//.test(t.img)?t.img:'',by:key(id),who:host?hostName:names[id],ok:host||!s.approval});
     push()}
   else if(m.t=='rm'){const q=S.queue.find(q=>q.id==m.id);if(q&&(host||q.by==key(id))){S.queue=S.queue.filter(x=>x!=q);push()}}
   else if(m.t=='skip'){
@@ -295,7 +305,7 @@ function draw(){
   $('#now').innerHTML=c?`<div class="now"><img src="${esc(c.img)}" alt=""><div class="grow"><b>${esc(c.name)}</b><small>${esc(c.artists)}</small></div></div>`:'<small>Nothing playing yet.</small>';
   $('#skip').textContent=isHost?'Skip':`Vote to skip (${V.votes}/${V.set.skip})`;
   if(!isHost&&!gpc)$('#gst').textContent=V.audio?'The host is sharing audio. Connecting…':'Waiting for the host to share audio…';
-  $('#queue').innerHTML=V.queue.map(q=>`<div class="t"><img src="${esc(q.img)}" alt=""><div class="grow"><b>${esc(q.name)}</b><small>${esc(q.artists)} · added by ${esc(q.who)}${q.ok?'':' · waiting for approval'}</small></div>`+
+  $('#queue').innerHTML=V.queue.map(q=>`<div class="t"><img src="${esc(q.img)}" alt=""><div class="grow"><b>${esc(q.name)}</b><small>${esc(q.artists)}</small><small class="by">added by ${esc(q.who)}${q.by==me?' (you)':''}${q.ok?'':' · waiting for approval'}</small></div>`+
     (isHost&&!q.ok?`<button data-a="ok" data-id="${esc(q.id)}">Approve</button>`:'')+
     (isHost||q.by==me?`<button class="g" data-a="rm" data-id="${esc(q.id)}">Remove</button>`:'')+`</div>`).join('')||'<small>The queue is empty. Search for a song above.</small>';
   if(isHost)$('#guests').innerHTML=Object.keys(conns).map(id=>`<div class="t"><div class="grow">${esc(names[id]||'Joining…')}<small>${stream?'audio: '+(ast[id]||'connecting'):'no audio shared yet'}</small></div><button class="g" data-a="kick" data-id="${esc(id)}">Kick</button></div>`).join('')||'<small>Nobody has joined yet.</small>';
@@ -309,7 +319,7 @@ document.addEventListener('click',async e=>{
   else if(a=='join')joinRoom();
   else if(a=='search')doSearch();
   else if(a=='add'){const r=R[b.dataset.i];r.added=true;drawRes();
-    if(!isHost){V={...V,queue:[...V.queue,{id:r.uri.slice(14),name:r.name,artists:r.artists,img:r.img,by:me,who:'You',ok:true,tmp:true}]};draw()}
+    if(!isHost){V={...V,queue:[...V.queue,{id:r.uri.slice(14),name:r.name,artists:r.artists,img:r.img,by:me,who:LS.gname||'Guest',ok:true,tmp:true}]};draw()}
     send({t:'add',track:r})}
   else if(a=='rm')send({t:'rm',id});
   else if(a=='skip')send({t:'skip'});
@@ -327,6 +337,8 @@ document.addEventListener('click',async e=>{
   else if(a=='kick'){const c=conns[id];try{c?.send({t:'kick'})}catch(_){}drop(id);setTimeout(()=>c?.close(),300);push()}
   }catch(err){say(err.message)}
 });
+$('#hname').value=LS.hname||'';
+$('#hname').addEventListener('input',e=>{const v=e.target.value.trim().slice(0,20);LS.hname=v;hostName=v||'Host';S.queue.forEach(q=>{if(q.by=='host')q.who=hostName});push()});
 $('#q').addEventListener('keydown',e=>{if(e.key=='Enter')doSearch()});
 for(const [k,f] of [['s-add',x=>S.set.canAdd=x.checked],['s-appr',x=>S.set.approval=x.checked],['s-max',x=>S.set.maxPer=+x.value||1],['s-skip',x=>S.set.skip=+x.value||1]])
   $('#'+k).addEventListener('change',e=>{f(e.target);push()});
