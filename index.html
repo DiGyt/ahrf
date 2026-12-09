@@ -25,6 +25,11 @@ button:focus-visible,input:focus-visible{outline:3px solid #fff}
 .voice-style-switch{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-top:7px}
 .voice-style-switch button{padding:8px 5px;font-size:.88rem;min-width:0}
 .voice-style-switch button[aria-pressed="true"]{background:var(--ac);color:#2a1200}
+ .online-card{padding:9px 12px}
+.online-heading{font-size:.72rem;color:var(--mut);font-weight:800;letter-spacing:.08em;text-transform:uppercase;margin-bottom:5px}
+.online-people{display:flex;align-items:center;flex-wrap:wrap;gap:6px 14px;min-height:20px}
+.online-person{display:inline-flex;align-items:center;gap:6px;max-width:100%;font-size:.9rem;line-height:1.25}
+.online-dot{width:8px;height:8px;flex:none;border-radius:50%;background:var(--ac);box-shadow:0 0 7px rgba(255,138,61,.45)}
 input[type=range]{padding:0;background:none;accent-color:var(--ac)}
 input,select{background:var(--in);color:var(--fg);border:0;font:inherit;padding:9px 12px;border-radius:8px;width:100%}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
@@ -85,6 +90,10 @@ body.guest .ho,body.host .go{display:none}
     <div class="row"><button id="skip" data-a="skip">Skip</button>
       <span class="ho row"><button class="g" data-a="pp">Play / pause</button><button class="g" data-a="start">Play next in queue</button></span></div>
     <div class="go" style="margin-top:10px"><audio id="au" controls autoplay playsinline></audio><audio id="mic" autoplay playsinline hidden></audio><small id="gst" style="margin-top:6px">Waiting for the host to share audio…</small><button class="g" data-a="reaudio" style="margin-top:6px">Reconnect audio</button></div></div>
+  <div class="card go online-card" id="onlineCard" aria-label="People online">
+    <div class="online-heading">Online</div>
+    <div class="online-people" id="onlinePeople" aria-live="polite"></div>
+  </div>
   <h2>Queue</h2><div class="card" id="queue"></div>
   <h2>Add songs</h2>
   <div class="card"><div class="row"><input id="q" placeholder="Search Spotify" style="flex:1"><button data-a="search">Search</button></div><div id="res"></div></div>
@@ -290,7 +299,7 @@ let hostName=LS.hname||'Host';
 const names={},conns={};let stream=null,sentFor=null,inSq=null,queueSyncingFor=null,pollInFlight=false; /* inSq = track we already put into Spotify's own queue */
 /* A guest is identified by the name they joined with, so songs survive leaving and rejoining */
 const key=id=>id=='host'?'host':'g:'+names[id];
-const view=()=>({t:'state',queue:S.queue,cur:S.cur,playing:S.playing,votes:S.votes.length,set:S.set,audio:!!stream});
+const view=()=>({t:'state',queue:S.queue,cur:S.cur,playing:S.playing,votes:S.votes.length,set:S.set,audio:!!stream,online:[{role:'host',name:hostName||'Host'},...Object.keys(conns).filter(id=>ast[id]==='connected').map(id=>({role:'guest',name:names[id]||'Guest'}))]});
 function push(){V=view();Object.values(conns).forEach(c=>c.open&&c.send(V));draw()}
 
 async function onMsg(id,m,reply){
@@ -380,7 +389,7 @@ async function call(id){
   pc.addTrack(musicDest.stream.getAudioTracks()[0],musicDest.stream);
   if(micDest)pc.addTrack(micDest.stream.getAudioTracks()[0],micDest.stream);
   pc.onicecandidate=e=>e.candidate&&conns[id]?.send({t:'ice',c:e.candidate.toJSON()});
-  pc.onconnectionstatechange=()=>{ast[id]=pc.connectionState;draw()};
+  pc.onconnectionstatechange=()=>{if(pcs[id]!==pc)return;ast[id]=pc.connectionState;push()};
   const o=await pc.createOffer();
   await pc.setLocalDescription({type:'offer',sdp:o.sdp.replace('useinbandfec=1','useinbandfec=1;stereo=1;sprop-stereo=1')});
   conns[id]?.send({t:'offer',sdp:pc.localDescription.sdp,mic:micDest?.stream.id});
@@ -419,7 +428,7 @@ function meter(d){
 }
 
 /* ---------- Host: networking ---------- */
-function drop(id){pcs[id]?.close();delete pcs[id];delete ast[id];delete conns[id];delete names[id];draw()}
+function drop(id){pcs[id]?.close();delete pcs[id];delete ast[id];delete conns[id];delete names[id];push()}
 function startHost(){
   peer=new Peer('hj-'+LS.room);
   peer.on('error',e=>{if(e.type=='unavailable-id'){say('Reconnecting room…');setTimeout(()=>{peer.destroy();startHost()},3000)}else say('Network problem: '+e.type)});
@@ -439,7 +448,7 @@ function connect(){
   const c=conn=peer.connect('hj-'+roomId,{reliable:true,serialization:'json'});
   c.on('open',()=>{say('');c.send({t:'hello',name:LS.gname||'Guest'})});
   c.on('data',m=>m.t=='offer'||m.t=='ice'?rtc(m):got(m));
-  c.on('close',()=>{if(c!==conn||kicked)return;say('Connection lost. Reconnecting…');later(3000)});
+  c.on('close',()=>{if(c!==conn||kicked)return;V={...V,online:[]};draw();say('Connection lost. Reconnecting…');later(3000)});
 }
 function retry(){
   if(kicked||peer.destroyed)return;
@@ -498,7 +507,14 @@ function got(m){
 function drawRes(){
   $('#res').innerHTML=R.map((r,i)=>`<div class="t"><img src="${esc(r.img)}" alt=""><div class="grow"><b>${esc(r.name)}</b><small>${esc(r.artists)}</small></div><button data-a="add" data-i="${i}" ${r.added?'disabled':''}>${r.added?'Added':'Add'}</button></div>`).join('')||'';
 }
+function drawOnline(){
+  const el=$('#onlinePeople');
+  if(!el)return;
+  const people=Array.isArray(V.online)?V.online:[{role:'host',name:'Host'}];
+  el.innerHTML=people.map(person=>`<span class="online-person" title="${person.role==='host'?'Host':'Guest'}"><span class="online-dot" aria-hidden="true"></span><span>${esc(person.name||'Guest')}</span></span>`).join('');
+}
 function draw(){
+  drawOnline();
   const c=V.cur;
   $('#now').innerHTML=c?`<div class="now"><img src="${esc(c.img)}" alt=""><div class="grow"><b>${esc(c.name)}</b><small>${esc(c.artists)}</small></div></div>`:'<small>Nothing playing yet.</small>';
   $('#skip').textContent=isHost?'Skip':`Vote to skip (${V.votes}/${V.set.skip})`;
