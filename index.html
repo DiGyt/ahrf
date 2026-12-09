@@ -11,6 +11,7 @@ h1{font:800 2.2rem/1 Georgia,serif;letter-spacing:-.02em;margin:.3em 0 .6em}
 h2{font-size:1.05rem;margin:1.6em 0 .4em}
 section,.card{background:var(--card);border-radius:12px;padding:14px;margin:10px 0}
 button{background:var(--ac);color:#2a1200;border:0;font:inherit;font-weight:700;padding:9px 14px;border-radius:8px;cursor:pointer}
+button:disabled{opacity:.6;cursor:default}
 button.g{background:var(--in);color:var(--fg)}
 button:focus-visible,input:focus-visible{outline:3px solid #fff}
 input,select{background:var(--in);color:var(--fg);border:0;font:inherit;padding:9px 12px;border-radius:8px;width:100%}
@@ -27,6 +28,7 @@ audio{width:100%}
 body.guest .ho,body.host .go{display:none}
 [hidden]{display:none!important}
 #msg{color:#ffd29e;min-height:1.4em}
+#msg:not(:empty){position:sticky;top:8px;z-index:9;background:var(--in);border-radius:8px;padding:8px 12px;box-shadow:0 4px 14px rgba(0,0,0,.4)}
 </style></head>
 <body><main>
 <h1>A.H.R.F.</h1>
@@ -50,7 +52,7 @@ body.guest .ho,body.host .go{display:none}
   <div class="card ho"><b>Invite link</b>
     <div class="row" style="margin-top:6px"><input id="inv" readonly style="flex:1"><button data-a="copy">Copy</button><button class="g" data-a="newroom">New room</button></div></div>
   <div class="card ho"><b style="white-space:normal">Audio for guests</b>
-    <p style="margin:.4em 0"><small style="white-space:normal">Windows: Share → Entire screen → tick “Share system audio”. Any computer: route Spotify into a virtual audio cable (BlackHole on Mac, VB-Cable on Windows) and pick it as the device. A single browser tab may give silence.</small></p>
+    <p style="margin:.4em 0"><small style="white-space:normal">Windows: Share → Entire screen → tick “Share system audio”. Any computer: route Spotify into a virtual audio cable (BlackHole on Mac, VB-Cable on Windows) and pick it as the device. A single browser tab may give silence. Phones/tablets (Android, iOS) can’t share screen audio: host from a computer.</small></p>
     <div class="row"><button data-a="share">Share screen or tab</button></div>
     <div class="row" style="margin-top:8px"><select id="dev" style="flex:1;width:auto"></select><button class="g" data-a="devs">Find devices</button><button data-a="dev">Use device</button></div>
     <p id="shst" style="margin:.5em 0 0"></p>
@@ -85,6 +87,9 @@ const roomId=new URLSearchParams(location.hash.slice(1)).get('room');
 const isHost=!roomId;
 const rnd=n=>[...crypto.getRandomValues(new Uint8Array(n))].map(b=>'abcdefghijkmnpqrstuvwxyz23456789'[b%32]).join('');
 const say=t=>{$('#msg').textContent=t||''};
+let wt;const warn=t=>{say(t);clearTimeout(wt);wt=setTimeout(()=>say(''),7000)};
+/* Audio robustness knobs: more buffer = fewer dropouts (e.g. over VPN) but more delay */
+const JITTER_MS=400,BITRATE=96000;
 let V={queue:[],cur:null,playing:false,votes:0,set:{canAdd:true,approval:false,maxPer:3,skip:2}};
 let R=[],peer,conn,me=isHost?'host':null,send;
 document.body.className=isHost?'host':'guest';
@@ -111,11 +116,14 @@ async function api(path,method='GET',body){
 /* ---------- Host: state, rules, messages ---------- */
 const S={queue:[],cur:null,playing:false,votes:[],set:V.set};
 const names={},conns={};let stream=null,sentFor=null;
+/* A guest is identified by the name they joined with, so songs survive leaving and rejoining */
+const key=id=>id=='host'?'host':'g:'+names[id];
 const view=()=>({t:'state',queue:S.queue,cur:S.cur,playing:S.playing,votes:S.votes.length,set:S.set,audio:!!stream});
 function push(){V=view();Object.values(conns).forEach(c=>c.open&&c.send(V));draw()}
 
 async function onMsg(id,m,reply){
   const s=S.set,host=id=='host';
+  if(!host&&m.t!='hello'&&!names[id])return;
   if(m.t=='hello'){names[id]=String(m.name||'Guest').slice(0,20);if(stream)call(id);push()}
   else if(m.t=='answer'){const pc=pcs[id];if(pc){await pc.setRemoteDescription({type:'answer',sdp:m.sdp});flush(pc)}}
   else if(m.t=='ice'){if(pcs[id])addIce(pcs[id],m.c)}
@@ -126,14 +134,14 @@ async function onMsg(id,m,reply){
   else if(m.t=='add'){
     const t=m.track||{}; if(!/^spotify:track:\w+$/.test(t.uri))return;
     if(!host&&!s.canAdd)return reply({t:'err',m:'The host turned off adding songs.'});
-    if(!host&&S.queue.filter(q=>q.by==id).length>=s.maxPer)return reply({t:'err',m:`You can have ${s.maxPer} songs in the queue at once.`});
+    if(!host&&S.queue.filter(q=>q.by==key(id)).length>=s.maxPer)return reply({t:'err',m:`Only ${s.maxPer} song${s.maxPer==1?'':'s'} allowed in the queue per person. Wait until one has played, or remove one.`});
     if(S.queue.some(q=>q.uri==t.uri))return reply({t:'err',m:'That song is already queued.'});
     S.queue.push({id:t.uri.slice(14),uri:t.uri,name:String(t.name).slice(0,120),artists:String(t.artists).slice(0,120),
-      img:/^https:\/\/i\.scdn\.co\//.test(t.img)?t.img:'',by:id,who:host?'Host':names[id],ok:host||!s.approval});
+      img:/^https:\/\/i\.scdn\.co\//.test(t.img)?t.img:'',by:key(id),who:host?'Host':names[id],ok:host||!s.approval});
     push()}
-  else if(m.t=='rm'){const q=S.queue.find(q=>q.id==m.id);if(q&&(host||q.by==id)){S.queue=S.queue.filter(x=>x!=q);push()}}
+  else if(m.t=='rm'){const q=S.queue.find(q=>q.id==m.id);if(q&&(host||q.by==key(id))){S.queue=S.queue.filter(x=>x!=q);push()}}
   else if(m.t=='skip'){
-    if(!S.votes.includes(id))S.votes.push(id);
+    if(!S.votes.includes(key(id)))S.votes.push(key(id));
     if(host||S.votes.length>=s.skip){S.votes=[];api('/me/player/next','POST').catch(e=>say(e.message))}
     push()}
 }
@@ -150,6 +158,12 @@ async function poll(){
   push();
 }
 
+/* ---------- Host: keep the device awake while hosting ---------- */
+let wl=null;
+async function keepAwake(){try{if('wakeLock'in navigator&&(!wl||wl.released))wl=await navigator.wakeLock.request('screen')}catch(e){}}
+function letSleep(){try{wl&&wl.release()}catch(e){}wl=null}
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState=='visible'&&isHost&&stream)keepAwake()});
+
 /* ---------- Host: audio relay (WebRTC, signalled over the data channel) ---------- */
 const ICE={iceServers:[{urls:'stun:stun.l.google.com:19302'}]},pcs={},ast={};
 const flush=pc=>(pc._p||[]).splice(0).forEach(c=>pc.addIceCandidate(c).catch(()=>{}));
@@ -163,10 +177,11 @@ async function call(id){
   pc.onicecandidate=e=>e.candidate&&conns[id]?.send({t:'ice',c:e.candidate.toJSON()});
   pc.onconnectionstatechange=()=>{ast[id]=pc.connectionState;draw()};
   const o=await pc.createOffer();
-  await pc.setLocalDescription({type:'offer',sdp:o.sdp.replace('useinbandfec=1','useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate=160000')});
+  await pc.setLocalDescription({type:'offer',sdp:o.sdp.replace('useinbandfec=1','useinbandfec=1;stereo=1;sprop-stereo=1')});
   conns[id]?.send({t:'offer',sdp:pc.localDescription.sdp,mic:micS?.id});
 }
 async function share(src){
+  if(src!='dev'&&!navigator.mediaDevices?.getDisplayMedia)return say('This browser can’t share screen audio (Chrome on Android and iOS don’t support it). Host from a computer.');
   const raw={echoCancellation:false,noiseSuppression:false,autoGainControl:false};
   if(src=='dev'&&!$('#dev').value)return say('Press “Find devices” first, then pick one.');
   let d;
@@ -180,8 +195,8 @@ async function share(src){
       :k=='browser'?'That tab has no audio to share. Tick “Also share tab audio”, or share the entire screen instead.'
       :'Single windows can’t carry audio. Share the entire screen and tick “Share system audio”.')}
   say(src=='dev'&&!LOOP.test($('#dev').selectedOptions[0].textContent)?'Heads up: this looks like a real microphone, so guests will hear the room, not the computer.':'');stream=d;
-  d.getAudioTracks()[0].onended=()=>{stream=null;Object.values(pcs).forEach(p=>p.close());$('#shst').textContent='Stopped';draw()};
-  meter(d);Object.keys(conns).forEach(id=>call(id));draw();
+  d.getAudioTracks()[0].onended=()=>{stream=null;Object.values(pcs).forEach(p=>p.close());letSleep();$('#shst').textContent='Stopped';draw()};
+  keepAwake();meter(d);Object.keys(conns).forEach(id=>call(id));draw();
 }
 const LOOP=/blackhole|cable|stereo mix|monitor|loopback|voicemeeter|soundflower|what u hear/i;
 async function devs(){
@@ -212,16 +227,18 @@ function startHost(){
   peer.on('connection',c=>{
     conns[c.peer]=c;
     c.on('data',m=>onMsg(c.peer,m,r=>c.send(r)));
+    /* queue entries are kept on purpose: they belong to the name, not the connection */
     c.on('close',()=>{pcs[c.peer]?.close();delete pcs[c.peer];delete ast[c.peer];delete conns[c.peer];delete names[c.peer];draw()});
   });
 }
 
 /* ---------- Guest ---------- */
 function joinRoom(){
-  const name=$('#name').value.trim()||'Guest'; LS.gname=name;
+  const name=$('#name').value.trim()||'Guest'; LS.gname=name; me='g:'+name;
   $('#join').hidden=true; $('#room').hidden=false; say('Connecting…');
+  setupMediaSession();
   peer=new Peer();
-  peer.on('open',id=>{me=id;
+  peer.on('open',id=>{
     conn=peer.connect('hj-'+roomId,{reliable:true,serialization:'json'});
     conn.on('open',()=>{say('');conn.send({t:'hello',name})});
     conn.on('data',m=>m.t=='offer'||m.t=='ice'?rtc(m):got(m));
@@ -229,6 +246,19 @@ function joinRoom(){
   });
   peer.on('error',e=>say(e.type=='peer-unavailable'?'The host isn’t online yet.':'Network problem: '+e.type));
   send=m=>conn&&conn.open&&conn.send(m);
+}
+
+/* Lock-screen controls + media notification help the phone keep playing with the screen off */
+function setupMediaSession(){
+  if(!('mediaSession'in navigator))return;
+  const ms=navigator.mediaSession,au=$('#au');
+  try{ms.setActionHandler('play',()=>au.play());ms.setActionHandler('pause',()=>au.pause());ms.setActionHandler('nexttrack',()=>send({t:'skip'}))}catch(e){}
+}
+let lastMeta=null;
+function updateMediaSession(c){
+  if(isHost||!('mediaSession'in navigator)||!c||lastMeta==c.id)return;
+  lastMeta=c.id;
+  try{navigator.mediaSession.metadata=new MediaMetadata({title:c.name,artist:c.artists,album:'A.H.R.F.',artwork:c.img?[{src:c.img,sizes:'64x64'}]:[]})}catch(e){}
 }
 
 let gpc;
@@ -241,12 +271,14 @@ async function rtc(m){
   pc.onconnectionstatechange=()=>gs(pc.connectionState=='connected'?'Live ✓':pc.connectionState=='failed'?'Audio connection failed. Reload and rejoin.':'Connecting audio…');
   pc.ontrack=e=>{
     if(e.streams[0]&&e.streams[0].id===m.mic){const mi=$('#mic');mi.srcObject=new MediaStream([e.track]);mi.play().catch(()=>{});return}
-    try{e.receiver.jitterBufferTarget=60}catch(_){}
+    try{e.receiver.jitterBufferTarget=JITTER_MS}catch(_){}
+    try{e.receiver.playoutDelayHint=JITTER_MS/1000}catch(_){}
     const au=$('#au');au.srcObject=new MediaStream([e.track]);au.play().catch(()=>gs('Press ▶ to start the audio'));
   };
   await pc.setRemoteDescription({type:'offer',sdp:m.sdp});flush(pc);
   const a=await pc.createAnswer();
-  await pc.setLocalDescription({type:'answer',sdp:a.sdp.replace('useinbandfec=1','useinbandfec=1;stereo=1;sprop-stereo=1')});
+  /* the receiver's fmtp tells the host how much bitrate to send */
+  await pc.setLocalDescription({type:'answer',sdp:a.sdp.replace('useinbandfec=1','useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate='+BITRATE)});
   send({t:'answer',sdp:pc.localDescription.sdp});
 }
 
@@ -254,7 +286,7 @@ async function rtc(m){
 function got(m){
   if(m.t=='state'){V=m;draw()}
   else if(m.t=='res'){R=m.r;drawRes()}
-  else if(m.t=='err'){say(m.m);V={...V,queue:V.queue.filter(q=>!q.tmp)};draw();R.forEach(r=>r.added=false);drawRes()}
+  else if(m.t=='err'){warn(m.m);V={...V,queue:V.queue.filter(q=>!q.tmp)};draw();R.forEach(r=>r.added=false);drawRes()}
 }
 function drawRes(){
   $('#res').innerHTML=R.map((r,i)=>`<div class="t"><img src="${esc(r.img)}" alt=""><div class="grow"><b>${esc(r.name)}</b><small>${esc(r.artists)}</small></div><button data-a="add" data-i="${i}" ${r.added?'disabled':''}>${r.added?'Added':'Add'}</button></div>`).join('')||'';
@@ -262,6 +294,7 @@ function drawRes(){
 function draw(){
   const c=V.cur;
   $('#now').innerHTML=c?`<div class="now"><img src="${esc(c.img)}" alt=""><div class="grow"><b>${esc(c.name)}</b><small>${esc(c.artists)}</small></div></div>`:'<small>Nothing playing yet.</small>';
+  updateMediaSession(c);
   $('#skip').textContent=isHost?'Skip':`Vote to skip (${V.votes}/${V.set.skip})`;
   if(!isHost&&!gpc)$('#gst').textContent=V.audio?'The host is sharing audio. Connecting…':'Waiting for the host to share audio…';
   $('#queue').innerHTML=V.queue.map(q=>`<div class="t"><img src="${esc(q.img)}" alt=""><div class="grow"><b>${esc(q.name)}</b><small>${esc(q.artists)} · added by ${esc(q.who)}${q.ok?'':' · waiting for approval'}</small></div>`+
@@ -325,6 +358,7 @@ addEventListener('keyup',e=>{if(isHost&&micT&&e.code=='Space'){e.preventDefault(
   if(!LS.rt){$('#login').hidden=false;$('#ru').value=BASE;$('#cid').value=LS.cid||'';return}
   LS.room=LS.room||rnd(12);
   $('#room').hidden=false;$('#inv').value=BASE+'#room='+LS.room;
+  if(!navigator.mediaDevices?.getDisplayMedia){const sb=$('[data-a=share]');sb.disabled=true;sb.textContent='Screen sharing not supported on this device'}
   send=m=>onMsg('host',m,got);
   startHost();draw();poll();setInterval(poll,2500);
 })();
