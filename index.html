@@ -204,30 +204,51 @@ async function playerApi(path, method='GET', body) {
   }
 }
 
-/* The app owns the full queue and mirrors only its next approved track to
-   Spotify. Confirm the item is visible before a subsequent Skip command. */
-async function ensureSpotifyQueue(uri) {
-  const readQueue = async () => {
-    const result = await api('/me/player/queue');
-    return result.queue || [];
-  };
+/* Every approved A.H.R.F. item is sent to Spotify immediately.
+   Spotify's public Web API has no endpoint for removing an item already sent
+   to Spotify's native Up Next queue, so removals can only update A.H.R.F. */
+let spotifyQueueChain = Promise.resolve();
+const spotifyTasks = new WeakMap();
+function queueSpotifyItem(item) {
+  const existingTask = spotifyTasks.get(item);
+  if (existingTask) return existingTask;
 
-  let items = await readQueue();
-  if (items.some(item => item.uri === uri)) return;
+  const task = spotifyQueueChain.then(async () => {
+    // A user may remove an item while it is waiting in the serialized queue.
+    if (!S.queue.includes(item) || !item.ok || item.spotifyQueued) return;
 
-  await playerApi('/me/player/queue?uri=' + encodeURIComponent(uri), 'POST');
-  for (let attempt = 0; attempt < 8; attempt++) {
-    await wait(300);
-    items = await readQueue();
-    if (items.some(item => item.uri === uri)) return;
-  }
-  throw new Error('Spotify did not show the requested track in its queue yet. The app will retry.');
+    item.spotifyAdding = true;
+    item.spotifyError = '';
+    push();
+    try {
+      await playerApi(
+        '/me/player/queue?uri=' + encodeURIComponent(item.uri),
+        'POST'
+      );
+      item.spotifyQueued = true;
+      if (!S.queue.includes(item)) {
+        warn('This song was removed from A.H.R.F. while Spotify was adding it. Spotify does not provide a public API to remove it from Up Next, so it may still play.');
+      }
+    } catch (e) {
+      item.spotifyError = e.message || 'Spotify queue request failed';
+      warn('Could not add "' + item.name + '" to Spotify: ' + item.spotifyError);
+    } finally {
+      item.spotifyAdding = false;
+      spotifyTasks.delete(item);
+      push();
+    }
+  });
+
+  spotifyTasks.set(item, task);
+  // Keep the chain alive after a failed task so later additions still run.
+  spotifyQueueChain = task.catch(() => {});
+  return task;
 }
 
 /* ---------- Host: state, rules, messages ---------- */
 const S={queue:[],cur:null,playing:false,votes:[],set:V.set};
 let hostName=LS.hname||'Host';
-const names={},conns={};let stream=null,sentFor=null,inSq=null,queueSyncingFor=null; /* inSq = track we already put into Spotify's own queue */
+const names={},conns={};let stream=null;
 /* A guest is identified by the name they joined with, so songs survive leaving and rejoining */
 const key=id=>id=='host'?'host':'g:'+names[id];
 const view=()=>({t:'state',queue:S.queue,cur:S.cur,playing:S.playing,votes:S.votes.length,set:S.set,audio:!!stream});
@@ -248,10 +269,25 @@ async function onMsg(id,m,reply){
     if(!host&&!s.canAdd)return reply({t:'err',m:'The host turned off adding songs.'});
     if(!host&&S.queue.filter(q=>q.by==key(id)).length>=s.maxPer)return reply({t:'err',m:`Only ${s.maxPer} song${s.maxPer==1?'':'s'} allowed in the queue per person. Wait until one has played, or remove one.`});
     if(S.queue.some(q=>q.uri==t.uri))return reply({t:'err',m:'That song is already queued.'});
-    S.queue.push({id:t.uri.slice(14),uri:t.uri,name:String(t.name).slice(0,120),artists:String(t.artists).slice(0,120),
-      img:/^https:\/\/i\.scdn\.co\//.test(t.img)?t.img:'',by:key(id),who:host?hostName:names[id],ok:host||!s.approval});
-    push()}
-  else if(m.t=='rm'){const q=S.queue.find(q=>q.id==m.id);if(q&&(host||q.by==key(id))){S.queue=S.queue.filter(x=>x!=q);push()}}
+    const item={id:t.uri.slice(14),uri:t.uri,name:String(t.name).slice(0,120),artists:String(t.artists).slice(0,120),
+      img:/^https:\/\/i\.scdn\.co\//.test(t.img)?t.img:'',by:key(id),who:host?hostName:names[id],ok:host||!s.approval,
+      spotifyQueued:false,spotifyAdding:false,spotifyError:''};
+    S.queue.push(item);
+    push();
+    // Approved songs go to Spotify immediately; songs awaiting host approval do not.
+    if(item.ok) await queueSpotifyItem(item);
+  }
+  else if(m.t=='rm'){
+    const q=S.queue.find(q=>q.id==m.id);
+    if(q&&(host||q.by==key(id))){
+      const alreadySent=q.spotifyQueued||q.spotifyAdding;
+      S.queue=S.queue.filter(x=>x!=q);
+      push();
+      if(alreadySent){
+        reply({t:'notice',m:'Removed from A.H.R.F. only. Spotify does not provide a public Web API command to remove an item already added to its Up Next queue, so this song may still play from Spotify.'});
+      }
+    }
+  }
   else if(m.t=='skip'){
     if(!S.votes.includes(key(id)))S.votes.push(key(id));
     if(host||S.votes.length>=s.skip){S.votes=[];playerApi('/me/player/next','POST').catch(e=>warn(e.message))}
@@ -263,31 +299,17 @@ async function poll(){
     if(it){
       if(S.cur?.id!=it.id){
         S.votes=[];
-        if(inSq&&inSq==it.uri)inSq=null;
         const i=S.queue.findIndex(q=>q.id==it.id&&q.ok);
         if(i>=0)S.queue.splice(i,1);
       }
       S.cur={id:it.id,name:it.name,artists:it.artists.map(a=>a.name).join(', '),img:it.album.images.slice(-1)[0]?.url||''};
       S.playing=p.is_playing;
-      const nx=S.queue.find(q=>q.ok);
-      if(nx&&sentFor!=it.id&&it.duration_ms-p.progress_ms<10000&&queueSyncingFor!==it.id){
-        queueSyncingFor=it.id;
-        try{
-          await ensureSpotifyQueue(nx.uri);
-          // Set these only after Spotify confirms the item is really queued.
-          inSq=nx.uri;
-          sentFor=it.id;
-        }finally{
-          if(queueSyncingFor===it.id)queueSyncingFor=null;
-        }
-      }
     }else{
       S.cur=null;
       S.playing=false;
     }
   }catch(e){
-    // A failed insertion must remain retryable and visible to the host.
-    if(e.status!==401)warn('Spotify sync: '+e.message);
+    if(e.status!==401)warn('Spotify status: '+e.message);
   }
   push();
 }
@@ -417,6 +439,7 @@ function got(m){
   if(m.t=='state'){V=m;draw()}
   else if(m.t=='res'){R=m.r;drawRes()}
   else if(m.t=='kick'){kicked=true;clearTimeout(rt);gpc?.close();say('You were removed by the host.')}
+  else if(m.t=='notice'){warn(m.m)}
   else if(m.t=='err'){warn(m.m);V={...V,queue:V.queue.filter(q=>!q.tmp)};draw();R.forEach(r=>r.added=false);drawRes()}
 }
 function drawRes(){
@@ -427,9 +450,9 @@ function draw(){
   $('#now').innerHTML=c?`<div class="now"><img src="${esc(c.img)}" alt=""><div class="grow"><b>${esc(c.name)}</b><small>${esc(c.artists)}</small></div></div>`:'<small>Nothing playing yet.</small>';
   $('#skip').textContent=isHost?'Skip':`Vote to skip (${V.votes}/${V.set.skip})`;
   if(!isHost&&!gpc)$('#gst').textContent=V.audio?'The host is sharing audio. Connecting…':'Waiting for the host to share audio…';
-  $('#queue').innerHTML=V.queue.map(q=>`<div class="t"><img src="${esc(q.img)}" alt=""><div class="grow"><b>${esc(q.name)}</b><small>${esc(q.artists)}</small><small class="by">added by ${esc(q.who)}${q.by==me?' (you)':''}${q.ok?'':' · waiting for approval'}</small></div>`+
+  $('#queue').innerHTML=V.queue.map(q=>{const spotifyStatus=q.spotifyError?' · Spotify error: '+q.spotifyError:q.spotifyQueued?' · sent to Spotify':q.spotifyAdding?' · sending to Spotify…':q.ok?' · waiting for Spotify':' · waiting for approval';return `<div class="t"><img src="${esc(q.img)}" alt=""><div class="grow"><b>${esc(q.name)}</b><small>${esc(q.artists)}</small><small class="by">added by ${esc(q.who)}${q.by==me?' (you)':''}${spotifyStatus}</small></div>`+
     (isHost&&!q.ok?`<button data-a="ok" data-id="${esc(q.id)}">Approve</button>`:'')+
-    (isHost||q.by==me?`<button class="g" data-a="rm" data-id="${esc(q.id)}">Remove</button>`:'')+`</div>`).join('')||'<small>The queue is empty. Search for a song above.</small>';
+    (isHost||q.by==me?`<button class="g" data-a="rm" data-id="${esc(q.id)}">Remove</button>`:'')+`</div>`}).join('')||'<small>The queue is empty. Search for a song above.</small>';
   if(isHost)$('#guests').innerHTML=Object.keys(conns).map(id=>`<div class="t"><div class="grow">${esc(names[id]||'Joining…')}<small>${stream?'audio: '+(ast[id]||'connecting'):'no audio shared yet'}</small></div><button class="g" data-a="kick" data-id="${esc(id)}">Kick</button></div>`).join('')||'<small>Nobody has joined yet.</small>';
 }
 function doSearch(){const q=$('#q').value.trim();if(q)send({t:'search',q})}
@@ -453,17 +476,17 @@ document.addEventListener('click',async e=>{
   else if(a=='start'){
     const n=S.queue.find(q=>q.ok);
     if(!n)return say('No approved songs in the queue.');
-    if(S.cur){
-      if(inSq!==n.uri){
-        await ensureSpotifyQueue(n.uri);
-        inSq=n.uri;
-      }
-      await playerApi('/me/player/next','POST');
-    }else{
-      await playerApi('/me/player/play','PUT',{uris:[n.uri]});
+    if(!n.spotifyQueued){
+      await queueSpotifyItem(n);
+      if(!n.spotifyQueued)return say('The song could not be added to Spotify. Check the Spotify error above.');
     }
+    if(S.cur)await playerApi('/me/player/next','POST');
+    else await playerApi('/me/player/play','PUT',{uris:[n.uri]});
   }
-  else if(a=='ok'){const q=S.queue.find(q=>q.id==id);if(q){q.ok=true;push()}}
+  else if(a=='ok'){
+    const q=S.queue.find(q=>q.id==id);
+    if(q){q.ok=true;push();await queueSpotifyItem(q)}
+  }
   else if(a=='kick'){const c=conns[id];try{c?.send({t:'kick'})}catch(_){}drop(id);setTimeout(()=>c?.close(),300);push()}
   }catch(err){warn(err.message)}
 });
