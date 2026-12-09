@@ -52,9 +52,8 @@ body.guest .ho,body.host .go{display:none}
   <div class="card ho"><b>Invite link</b>
     <div class="row" style="margin-top:6px"><input id="inv" readonly style="flex:1"><button data-a="copy">Copy</button><button class="g" data-a="newroom">New room</button></div></div>
   <div class="card ho"><b style="white-space:normal">Audio for guests</b>
-    <p style="margin:.4em 0"><small style="white-space:normal">Windows: Share → Entire screen → tick “Share system audio”. Any computer: route Spotify into a virtual audio cable (BlackHole on Mac, VB-Cable on Windows) and pick it as the device. A single browser tab may give silence. Phones/tablets (Android, iOS) can’t share screen audio: host from a computer.</small></p>
+    <p style="margin:.4em 0"><small style="white-space:normal">Use Chrome or Edge on a computer. Windows: Share → Entire screen → tick “Share system audio”. Mac: needs Chrome 141+ on macOS 14.2+. A single browser tab may give silence. The microphone is only used for the talk button, never for music.</small></p>
     <div class="row"><button data-a="share">Share screen or tab</button></div>
-    <div class="row" style="margin-top:8px"><select id="dev" style="flex:1;width:auto"></select><button class="g" data-a="devs">Find devices</button><button data-a="dev">Use device</button></div>
     <p id="shst" style="margin:.5em 0 0"></p>
     <button id="ptt" class="g" style="margin-top:10px;width:100%;padding:16px;touch-action:none;user-select:none">Enable talk button</button></div>
 
@@ -180,32 +179,21 @@ async function call(id){
   await pc.setLocalDescription({type:'offer',sdp:o.sdp.replace('useinbandfec=1','useinbandfec=1;stereo=1;sprop-stereo=1')});
   conns[id]?.send({t:'offer',sdp:pc.localDescription.sdp,mic:micS?.id});
 }
-async function share(src){
-  if(src!='dev'&&!navigator.mediaDevices?.getDisplayMedia)return say('This browser can’t share screen audio (Chrome on Android and iOS don’t support it). Host from a computer.');
+async function share(){
+  if(!navigator.mediaDevices?.getDisplayMedia)return say('This browser can’t share screen audio (Chrome on Android and iOS don’t support it). Host from a computer with Chrome or Edge.');
   const raw={echoCancellation:false,noiseSuppression:false,autoGainControl:false};
-  if(src=='dev'&&!$('#dev').value)return say('Press “Find devices” first, then pick one.');
   let d;
-  try{d=src=='dev'?await navigator.mediaDevices.getUserMedia({audio:{...raw,channelCount:2,deviceId:{exact:$('#dev').value}}})
-    :await navigator.mediaDevices.getDisplayMedia({video:true,audio:{...raw,systemAudio:'include'}})}
+  try{d=await navigator.mediaDevices.getDisplayMedia({video:true,audio:{...raw,systemAudio:'include'}})}
   catch(e){return say('Could not start sharing: '+e.message)}
   if(!d.getAudioTracks().length){
     const k=d.getVideoTracks()[0]?.getSettings().displaySurface;d.getTracks().forEach(t=>t.stop());
-    return say(/Firefox/.test(navigator.userAgent)?'Firefox can’t share any sound from screens or tabs. Use Chrome or Edge, or an audio device.'
+    return say(/Firefox/.test(navigator.userAgent)?'Firefox can’t share any sound from screens or tabs. Use Chrome or Edge on a computer.'
       :k=='monitor'?'The screen was shared without audio. System audio needs Chrome or Edge on Windows, or Chrome 141+ on macOS 14.2+. Tick “Share system audio” in the picker.'
       :k=='browser'?'That tab has no audio to share. Tick “Also share tab audio”, or share the entire screen instead.'
       :'Single windows can’t carry audio. Share the entire screen and tick “Share system audio”.')}
-  say(src=='dev'&&!LOOP.test($('#dev').selectedOptions[0].textContent)?'Heads up: this looks like a real microphone, so guests will hear the room, not the computer.':'');stream=d;
+  say('');stream=d;
   d.getAudioTracks()[0].onended=()=>{stream=null;Object.values(pcs).forEach(p=>p.close());letSleep();$('#shst').textContent='Stopped';draw()};
   keepAwake();meter(d);Object.keys(conns).forEach(id=>call(id));draw();
-}
-const LOOP=/blackhole|cable|stereo mix|monitor|loopback|voicemeeter|soundflower|what u hear/i;
-async function devs(){
-  try{(await navigator.mediaDevices.getUserMedia({audio:true})).getTracks().forEach(t=>t.stop());
-    const l=(await navigator.mediaDevices.enumerateDevices()).filter(x=>x.kind=='audioinput');
-    l.sort((a,b)=>LOOP.test(b.label)-LOOP.test(a.label));
-    $('#dev').innerHTML=l.map(x=>`<option value="${esc(x.deviceId)}">${LOOP.test(x.label)?'★ ':''}${esc(x.label||'Input')}</option>`).join('');
-    say(l.some(x=>LOOP.test(x.label))?'':'No computer-audio device found. Install BlackHole (Mac) or VB-Cable (Windows), or enable “Stereo Mix”. On Linux look for “Monitor of …”.')}
-  catch(e){say('Could not list devices: '+e.message)}
 }
 function meter(d){
   const ac=new AudioContext(),an=ac.createAnalyser(),buf=new Uint8Array(an.fftSize);ac.resume();
@@ -215,7 +203,7 @@ function meter(d){
     if(stream!==d){clearInterval(iv);ac.close();return}
     an.getByteTimeDomainData(buf);let m=0;for(const v of buf)m=Math.max(m,Math.abs(v-128));
     quiet=m<2?quiet+1:0;
-    $('#shst').textContent=quiet>15?'⚠ Sharing, but the source is silent. The browser gets no sound from it (Spotify may block tab capture). Try system audio or an audio device.':'Sharing ✓  '+'▮'.repeat(Math.min(12,Math.round(m/3)));
+    $('#shst').textContent=quiet>15?'⚠ Sharing, but the source is silent. The browser gets no sound from it (Spotify may block tab capture). Try sharing the entire screen with system audio.':'Sharing ✓  '+'▮'.repeat(Math.min(12,Math.round(m/3)));
   },300);
 }
 
@@ -318,8 +306,6 @@ document.addEventListener('click',async e=>{
   else if(a=='copy'){await navigator.clipboard.writeText($('#inv').value);b.textContent='Copied'}
   else if(a=='newroom'){LS.room=rnd(12);location.reload()}
   else if(a=='share')share();
-  else if(a=='dev')share('dev');
-  else if(a=='devs')devs();
   else if(a=='reaudio')send({t:'hello',name:LS.gname||'Guest'});
   else if(a=='pp')await api('/me/player/'+(S.playing?'pause':'play'),'PUT');
   else if(a=='start'){const n=S.queue.find(q=>q.ok);if(n)await api('/me/player/play','PUT',{uris:[n.uri]});else say('No approved songs in the queue.')}
