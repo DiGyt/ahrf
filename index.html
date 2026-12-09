@@ -14,6 +14,7 @@ button{background:var(--ac);color:#2a1200;border:0;font:inherit;font-weight:700;
 button:disabled{opacity:.6;cursor:default}
 button.g{background:var(--in);color:var(--fg)}
 button:focus-visible,input:focus-visible{outline:3px solid #fff}
+input[type=range]{padding:0;background:none;accent-color:var(--ac)}
 input,select{background:var(--in);color:var(--fg);border:0;font:inherit;padding:9px 12px;border-radius:8px;width:100%}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .t{display:flex;gap:10px;align-items:center;padding:6px 0}
@@ -55,7 +56,9 @@ body.guest .ho,body.host .go{display:none}
     <p style="margin:.4em 0"><small style="white-space:normal">Use Chrome or Edge on a computer. Windows: Share → Entire screen → tick “Share system audio”. Mac: needs Chrome 141+ on macOS 14.2+. A single browser tab may give silence. The microphone is only used for the talk button, never for music.</small></p>
     <div class="row"><button data-a="share">Share screen or tab</button></div>
     <p id="shst" style="margin:.5em 0 0"></p>
-    <button id="ptt" class="g" style="margin-top:10px;width:100%;padding:16px;touch-action:none;user-select:none">Enable talk button</button></div>
+    <button id="ptt" class="g" style="margin-top:10px;width:100%;padding:16px;touch-action:none;user-select:none">Enable talk button</button>
+    <div style="margin-top:10px"><div class="row"><small style="flex:none">Music</small><input type="range" id="mix" min="0" max="100" style="flex:1" aria-label="Voice versus music while talking"><small style="flex:none">Voice</small></div>
+    <small id="mixv" style="white-space:normal"></small></div></div>
 
   <div class="card"><div id="now"></div>
     <div class="row"><button id="skip" data-a="skip">Skip</button>
@@ -114,7 +117,7 @@ async function api(path,method='GET',body){
 
 /* ---------- Host: state, rules, messages ---------- */
 const S={queue:[],cur:null,playing:false,votes:[],set:V.set};
-const names={},conns={};let stream=null,sentFor=null;
+const names={},conns={};let stream=null,sentFor=null,inSq=null; /* inSq = track we already put into Spotify's own queue */
 /* A guest is identified by the name they joined with, so songs survive leaving and rejoining */
 const key=id=>id=='host'?'host':'g:'+names[id];
 const view=()=>({t:'state',queue:S.queue,cur:S.cur,playing:S.playing,votes:S.votes.length,set:S.set,audio:!!stream});
@@ -147,11 +150,11 @@ async function onMsg(id,m,reply){
 async function poll(){
   try{const p=await api('/me/player'),it=p.item;
     if(it){
-      if(S.cur?.id!=it.id){S.votes=[];const i=S.queue.findIndex(q=>q.id==it.id&&q.ok);if(i>=0)S.queue.splice(i,1)}
+      if(S.cur?.id!=it.id){S.votes=[];if(inSq&&inSq==it.uri)inSq=null;const i=S.queue.findIndex(q=>q.id==it.id&&q.ok);if(i>=0)S.queue.splice(i,1)}
       S.cur={id:it.id,name:it.name,artists:it.artists.map(a=>a.name).join(', '),img:it.album.images.slice(-1)[0]?.url||''};
       S.playing=p.is_playing;
       const nx=S.queue.find(q=>q.ok);
-      if(nx&&sentFor!=it.id&&it.duration_ms-p.progress_ms<10000){sentFor=it.id;await api('/me/player/queue?uri='+encodeURIComponent(nx.uri),'POST')}
+      if(nx&&sentFor!=it.id&&it.duration_ms-p.progress_ms<10000){sentFor=it.id;await api('/me/player/queue?uri='+encodeURIComponent(nx.uri),'POST');inSq=nx.uri}
     }else{S.cur=null;S.playing=false}
   }catch(e){}
   push();
@@ -171,13 +174,13 @@ async function call(id){
   if(!stream||!conns[id])return;
   pcs[id]?.close();
   const pc=pcs[id]=new RTCPeerConnection(ICE);
-  stream.getAudioTracks().forEach(t=>{t.contentHint='music';pc.addTrack(t,stream)});
-  if(micT)pc.addTrack(micT,micS);
+  pc.addTrack(musicDest.stream.getAudioTracks()[0],musicDest.stream);
+  if(micDest)pc.addTrack(micDest.stream.getAudioTracks()[0],micDest.stream);
   pc.onicecandidate=e=>e.candidate&&conns[id]?.send({t:'ice',c:e.candidate.toJSON()});
   pc.onconnectionstatechange=()=>{ast[id]=pc.connectionState;draw()};
   const o=await pc.createOffer();
   await pc.setLocalDescription({type:'offer',sdp:o.sdp.replace('useinbandfec=1','useinbandfec=1;stereo=1;sprop-stereo=1')});
-  conns[id]?.send({t:'offer',sdp:pc.localDescription.sdp,mic:micS?.id});
+  conns[id]?.send({t:'offer',sdp:pc.localDescription.sdp,mic:micDest?.stream.id});
 }
 async function share(){
   if(!navigator.mediaDevices?.getDisplayMedia)return say('This browser can’t share screen audio (Chrome on Android and iOS don’t support it). Host from a computer with Chrome or Edge.');
@@ -191,8 +194,8 @@ async function share(){
       :k=='monitor'?'The screen was shared without audio. System audio needs Chrome or Edge on Windows, or Chrome 141+ on macOS 14.2+. Tick “Share system audio” in the picker.'
       :k=='browser'?'That tab has no audio to share. Tick “Also share tab audio”, or share the entire screen instead.'
       :'Single windows can’t carry audio. Share the entire screen and tick “Share system audio”.')}
-  say('');stream=d;
-  d.getAudioTracks()[0].onended=()=>{stream=null;Object.values(pcs).forEach(p=>p.close());letSleep();$('#shst').textContent='Stopped';draw()};
+  say('');stream=d;buildMusic(d);
+  d.getAudioTracks()[0].onended=()=>{stream=null;try{musicSrc.disconnect()}catch(_){}Object.values(pcs).forEach(p=>p.close());letSleep();$('#shst').textContent='Stopped';draw()};
   keepAwake();meter(d);Object.keys(conns).forEach(id=>call(id));draw();
 }
 function meter(d){
@@ -208,46 +211,50 @@ function meter(d){
 }
 
 /* ---------- Host: networking ---------- */
+function drop(id){pcs[id]?.close();delete pcs[id];delete ast[id];delete conns[id];delete names[id];draw()}
 function startHost(){
   peer=new Peer('hj-'+LS.room);
   peer.on('error',e=>{if(e.type=='unavailable-id'){say('Reconnecting room…');setTimeout(()=>{peer.destroy();startHost()},3000)}else say('Network problem: '+e.type)});
   peer.on('open',()=>say(''));
   peer.on('connection',c=>{
-    conns[c.peer]=c;
+    const old=conns[c.peer];conns[c.peer]=c;if(old&&old!==c)old.close();
     c.on('data',m=>onMsg(c.peer,m,r=>c.send(r)));
     /* queue entries are kept on purpose: they belong to the name, not the connection */
-    c.on('close',()=>{pcs[c.peer]?.close();delete pcs[c.peer];delete ast[c.peer];delete conns[c.peer];delete names[c.peer];draw()});
+    c.on('close',()=>{if(conns[c.peer]===c)drop(c.peer)});
   });
 }
 
 /* ---------- Guest ---------- */
+let kicked=false,rt=null;
+const later=ms=>{clearTimeout(rt);rt=setTimeout(retry,ms)};
+function connect(){
+  const c=conn=peer.connect('hj-'+roomId,{reliable:true,serialization:'json'});
+  c.on('open',()=>{say('');c.send({t:'hello',name:LS.gname||'Guest'})});
+  c.on('data',m=>m.t=='offer'||m.t=='ice'?rtc(m):got(m));
+  c.on('close',()=>{if(c!==conn||kicked)return;say('Connection lost. Reconnecting…');later(3000)});
+}
+function retry(){
+  if(kicked||peer.destroyed)return;
+  if(peer.disconnected){peer.reconnect();return later(2000)}
+  if(!peer.open)return later(2000);
+  connect();
+}
 function joinRoom(){
   const name=$('#name').value.trim()||'Guest'; LS.gname=name; me='g:'+name;
   $('#join').hidden=true; $('#room').hidden=false; say('Connecting…');
-  setupMediaSession();
   peer=new Peer();
-  peer.on('open',id=>{
-    conn=peer.connect('hj-'+roomId,{reliable:true,serialization:'json'});
-    conn.on('open',()=>{say('');conn.send({t:'hello',name})});
-    conn.on('data',m=>m.t=='offer'||m.t=='ice'?rtc(m):got(m));
-    conn.on('close',()=>say('Disconnected from the host. Reload to rejoin.'));
-  });
-  peer.on('error',e=>say(e.type=='peer-unavailable'?'The host isn’t online yet.':'Network problem: '+e.type));
+  peer.once('open',connect);
+  peer.on('error',e=>{if(e.type=='peer-unavailable'){say('The host isn’t online yet. Retrying…');later(4000)}else say('Network problem: '+e.type)});
   send=m=>conn&&conn.open&&conn.send(m);
 }
-
-/* Lock-screen controls + media notification help the phone keep playing with the screen off */
-function setupMediaSession(){
-  if(!('mediaSession'in navigator))return;
-  const ms=navigator.mediaSession,au=$('#au');
-  try{ms.setActionHandler('play',()=>au.play());ms.setActionHandler('pause',()=>au.pause());ms.setActionHandler('nexttrack',()=>send({t:'skip'}))}catch(e){}
-}
-let lastMeta=null;
-function updateMediaSession(c){
-  if(isHost||!('mediaSession'in navigator)||!c||lastMeta==c.id)return;
-  lastMeta=c.id;
-  try{navigator.mediaSession.metadata=new MediaMetadata({title:c.name,artist:c.artists,album:'A.H.R.F.',artwork:c.img?[{src:c.img,sizes:'64x64'}]:[]})}catch(e){}
-}
+/* keep the stream going when the phone sleeps or another app grabs the audio */
+$('#au').addEventListener('pause',()=>{if(!isHost&&document.hidden)setTimeout(()=>{if(document.hidden)$('#au').play().catch(()=>{})},400)});
+document.addEventListener('visibilitychange',()=>{
+  if(isHost||document.visibilityState!='visible'||!peer)return;
+  const au=$('#au');if(au.srcObject&&au.paused)au.play().catch(()=>{});
+  if(!conn||!conn.open)later(300);
+  else if(gpc&&gpc.connectionState!='connected')send({t:'hello',name:LS.gname||'Guest'});
+});
 
 let gpc;
 async function rtc(m){
@@ -256,7 +263,10 @@ async function rtc(m){
   gpc?.close();
   const pc=gpc=new RTCPeerConnection(ICE);
   pc.onicecandidate=e=>e.candidate&&send({t:'ice',c:e.candidate.toJSON()});
-  pc.onconnectionstatechange=()=>gs(pc.connectionState=='connected'?'Live ✓':pc.connectionState=='failed'?'Audio connection failed. Reload and rejoin.':'Connecting audio…');
+  const hm=()=>new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});
+  pc.onconnectionstatechange=()=>{const s=pc.connectionState;
+    gs(s=='connected'?'Live ✓':s=='failed'?'Audio dropped at '+hm()+'. Reconnecting…':s=='disconnected'?'Audio interrupted at '+hm()+'…':'Connecting audio…');
+    if(s=='failed')setTimeout(()=>{if(pc===gpc)send({t:'hello',name:LS.gname||'Guest'})},1500)};
   pc.ontrack=e=>{
     if(e.streams[0]&&e.streams[0].id===m.mic){const mi=$('#mic');mi.srcObject=new MediaStream([e.track]);mi.play().catch(()=>{});return}
     try{e.receiver.jitterBufferTarget=JITTER_MS}catch(_){}
@@ -274,6 +284,7 @@ async function rtc(m){
 function got(m){
   if(m.t=='state'){V=m;draw()}
   else if(m.t=='res'){R=m.r;drawRes()}
+  else if(m.t=='kick'){kicked=true;clearTimeout(rt);gpc?.close();say('You were removed by the host.')}
   else if(m.t=='err'){warn(m.m);V={...V,queue:V.queue.filter(q=>!q.tmp)};draw();R.forEach(r=>r.added=false);drawRes()}
 }
 function drawRes(){
@@ -282,7 +293,6 @@ function drawRes(){
 function draw(){
   const c=V.cur;
   $('#now').innerHTML=c?`<div class="now"><img src="${esc(c.img)}" alt=""><div class="grow"><b>${esc(c.name)}</b><small>${esc(c.artists)}</small></div></div>`:'<small>Nothing playing yet.</small>';
-  updateMediaSession(c);
   $('#skip').textContent=isHost?'Skip':`Vote to skip (${V.votes}/${V.set.skip})`;
   if(!isHost&&!gpc)$('#gst').textContent=V.audio?'The host is sharing audio. Connecting…':'Waiting for the host to share audio…';
   $('#queue').innerHTML=V.queue.map(q=>`<div class="t"><img src="${esc(q.img)}" alt=""><div class="grow"><b>${esc(q.name)}</b><small>${esc(q.artists)} · added by ${esc(q.who)}${q.ok?'':' · waiting for approval'}</small></div>`+
@@ -308,26 +318,52 @@ document.addEventListener('click',async e=>{
   else if(a=='share')share();
   else if(a=='reaudio')send({t:'hello',name:LS.gname||'Guest'});
   else if(a=='pp')await api('/me/player/'+(S.playing?'pause':'play'),'PUT');
-  else if(a=='start'){const n=S.queue.find(q=>q.ok);if(n)await api('/me/player/play','PUT',{uris:[n.uri]});else say('No approved songs in the queue.')}
+  else if(a=='start'){const n=S.queue.find(q=>q.ok);if(!n)return say('No approved songs in the queue.');
+    if(S.cur){ /* use Spotify's queue + next, so the playlist/album keeps going afterwards */
+      if(inSq!=n.uri){await api('/me/player/queue?uri='+encodeURIComponent(n.uri),'POST');inSq=n.uri}
+      await api('/me/player/next','POST')}
+    else await api('/me/player/play','PUT',{uris:[n.uri]})}
   else if(a=='ok'){const q=S.queue.find(q=>q.id==id);if(q){q.ok=true;push()}}
-  else if(a=='kick'){conns[id]?.close();delete conns[id];push()}
+  else if(a=='kick'){const c=conns[id];try{c?.send({t:'kick'})}catch(_){}drop(id);setTimeout(()=>c?.close(),300);push()}
   }catch(err){say(err.message)}
 });
 $('#q').addEventListener('keydown',e=>{if(e.key=='Enter')doSearch()});
 for(const [k,f] of [['s-add',x=>S.set.canAdd=x.checked],['s-appr',x=>S.set.approval=x.checked],['s-max',x=>S.set.maxPer=+x.value||1],['s-skip',x=>S.set.skip=+x.value||1]])
   $('#'+k).addEventListener('change',e=>{f(e.target);push()});
 
+/* ---------- Host: mixing (music + voice) ---------- */
+let AC=null,musicSrc,musicG,musicDest,micSrc,micG,micDest,talking=false;
+const ctx=()=>{AC=AC||new AudioContext({latencyHint:'interactive'});AC.resume();return AC};
+function buildMusic(d){
+  const ac=ctx();try{musicSrc?.disconnect()}catch(_){}
+  musicSrc=ac.createMediaStreamSource(new MediaStream(d.getAudioTracks()));
+  musicG=musicG||ac.createGain();musicDest=musicDest||ac.createMediaStreamDestination();
+  musicSrc.connect(musicG);musicG.connect(musicDest);
+  musicDest.stream.getAudioTracks()[0].contentHint='music';mix();
+}
+/* slider 0 = music only, 100 = voice only, middle = both at full volume; applies only while the talk button is held */
+function mix(){
+  const r=(+$('#mix').value)/100,vo=Math.min(1,2*r),mu=Math.min(1,2*(1-r));
+  $('#mixv').textContent=`While talking: music ${Math.round(mu*100)}% · voice ${Math.round(vo*100)}%`;
+  if(!AC)return;const t=AC.currentTime;
+  musicG?.gain.setTargetAtTime(talking?mu:1,t,.02);
+  micG?.gain.setTargetAtTime(talking?vo:0,t,.02);
+}
+$('#mix').value=LS.mix??70;mix();
+$('#mix').addEventListener('input',e=>{LS.mix=e.target.value;mix()});
+
 /* ---------- Host: push-to-talk ---------- */
 let micS=null,micT=null;const ptt=$('#ptt');
 async function micOn(){
   try{micS=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}})}catch(e){return say('Microphone blocked: '+e.message)}
-  micT=micS.getAudioTracks()[0];micT.enabled=false;ptt.textContent='Hold to talk (or hold Space)';
+  micT=micS.getAudioTracks()[0];micT.enabled=false;
+  const ac=ctx();micSrc=ac.createMediaStreamSource(micS);micG=ac.createGain();micG.gain.value=0;micDest=ac.createMediaStreamDestination();micSrc.connect(micG);micG.connect(micDest);ptt.textContent='Hold to talk (or hold Space)';
   if(stream)Object.keys(conns).forEach(id=>call(id));else say('Talk button ready. Start sharing audio so guests can hear you.');
 }
 function talk(on){
   if(!micT)return;
   if(on&&!stream)say('Start sharing audio first.');
-  micT.enabled=on&&!!stream;
+  micT.enabled=on&&!!stream;talking=micT.enabled;mix();
   ptt.style.background=micT.enabled?'#ff4d4d':'';ptt.style.color=micT.enabled?'#fff':'';
   ptt.textContent=micT.enabled?'🎙 Talking…':'Hold to talk (or hold Space)';
 }
