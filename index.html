@@ -22,6 +22,9 @@ button{background:var(--ac);color:#2a1200;border:0;font:inherit;font-weight:700;
 button:disabled{opacity:.6;cursor:default}
 button.g{background:var(--in);color:var(--fg)}
 button:focus-visible,input:focus-visible{outline:3px solid #fff}
+.voice-style-switch{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-top:7px}
+.voice-style-switch button{padding:8px 5px;font-size:.88rem;min-width:0}
+.voice-style-switch button[aria-pressed="true"]{background:var(--ac);color:#2a1200}
 input[type=range]{padding:0;background:none;accent-color:var(--ac)}
 input,select{background:var(--in);color:var(--fg);border:0;font:inherit;padding:9px 12px;border-radius:8px;width:100%}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
@@ -67,7 +70,16 @@ body.guest .ho,body.host .go{display:none}
     <p id="shst" style="margin:.5em 0 0"></p>
     <button id="ptt" class="g" style="margin-top:10px;width:100%;padding:16px;touch-action:none;user-select:none">Enable talk button</button>
     <div style="margin-top:10px"><div class="row"><small style="flex:none">Music</small><input type="range" id="mix" min="0" max="100" style="flex:1" aria-label="Voice versus music while talking"><small style="flex:none">Voice</small></div>
-    <small id="mixv" style="white-space:normal"></small></div></div>
+    <small id="mixv" style="white-space:normal"></small></div>
+    <div style="margin-top:14px">
+      <small style="white-space:normal;font-weight:700;color:var(--fg)">Voice style</small>
+      <div class="voice-style-switch" id="voiceStyleSwitch" role="group" aria-label="Radio moderator voice style">
+        <button type="button" class="g voice-style-btn" data-voice-style="studio" aria-pressed="true">Studio</button>
+        <button type="button" class="g voice-style-btn" data-voice-style="warm" aria-pressed="false">Warm boom</button>
+        <button type="button" class="g voice-style-btn" data-voice-style="hall" aria-pressed="false">Hall</button>
+      </div>
+      <small id="voiceStyleDesc" style="white-space:normal;margin-top:7px">Clean studio voice with controlled warmth and clear presence.</small>
+    </div></div>
 
   <div class="card"><div id="now"></div>
     <div class="row"><button id="skip" data-a="skip">Skip</button>
@@ -536,10 +548,81 @@ $('#q').addEventListener('keydown',e=>{if(e.key=='Enter')doSearch()});
 for(const [k,f] of [['s-add',x=>S.set.canAdd=x.checked],['s-appr',x=>S.set.approval=x.checked],['s-max',x=>S.set.maxPer=+x.value||1],['s-skip',x=>S.set.skip=+x.value||1]])
   $('#'+k).addEventListener('change',e=>{f(e.target);push()});
 
-/* ---------- Host: mixing (music + voice) ---------- */
-let AC=null,musicSrc,musicG,musicDest,micSrc,micHP,micComp,micG,micDest,talking=false;
-const MIC_BOOST=4; // +12 dB microphone trim before transmission, with compression to control peaks
-const ctx=()=>{AC=AC||new AudioContext({latencyHint:'interactive'});AC.resume();return AC};
+/* ---------- Host: mixing (music + voice + radio moderator styles) ---------- */
+let AC=null,musicSrc,musicG,musicDest;
+let micSrc,micHP,micLow,micBody,micPresence,micComp,micG,micDry,micConvolver,micWet,micDest,talking=false;
+const MIC_BOOST=4; // +12 dB microphone trim after compression
+const ctx=()=>{AC=AC||new AudioContext({latencyHint:'interactive'});if(AC.state==='suspended')AC.resume();return AC};
+
+const VOICE_STYLES={
+  studio:{
+    label:'Studio',
+    description:'Clean, close studio voice: gentle warmth, a little low-mid cleanup and clear speech presence. No added reverb.',
+    hp:80,lowHz:140,lowDb:1.5,bodyHz:280,bodyDb:-1.5,bodyQ:.85,presHz:3200,presDb:2.5,presQ:.85,wet:0
+  },
+  warm:{
+    label:'Warm boom',
+    description:'Classic warm moderator sound: fuller low end and chest resonance, with a modest presence lift so the voice stays intelligible. No added reverb.',
+    hp:65,lowHz:130,lowDb:5,bodyHz:230,bodyDb:1.8,bodyQ:.8,presHz:2900,presDb:2,presQ:.9,wet:0
+  },
+  hall:{
+    label:'Hall',
+    description:'Broadcast-style tone with a subtle small-hall tail. The reverb is deliberately restrained so speech remains clear.',
+    hp:75,lowHz:145,lowDb:2.5,bodyHz:270,bodyDb:-1.2,bodyQ:.85,presHz:3300,presDb:2.7,presQ:.85,wet:.13
+  }
+};
+let activeVoiceStyle=VOICE_STYLES[LS.voiceStyle]?LS.voiceStyle:'studio';
+
+function makeHallImpulse(ac,seconds=1.45,decay=2.7){
+  const length=Math.max(1,Math.floor(ac.sampleRate*seconds));
+  const impulse=ac.createBuffer(2,length,ac.sampleRate);
+  for(let ch=0;ch<2;ch++){
+    const data=impulse.getChannelData(ch);
+    for(let i=0;i<length;i++){
+      const x=i/length;
+      // A diffuse, decaying impulse response generated locally (no external assets).
+      const envelope=Math.pow(1-x,decay);
+      data[i]=(Math.random()*2-1)*envelope*(ch===0?1:.94);
+    }
+  }
+  return impulse;
+}
+
+function applyVoiceStyle(style=activeVoiceStyle){
+  if(!VOICE_STYLES[style])style='studio';
+  activeVoiceStyle=style;
+  LS.voiceStyle=style;
+  const preset=VOICE_STYLES[style];
+  if(micHP){micHP.frequency.setTargetAtTime(preset.hp,AC.currentTime,.04)}
+  if(micLow){
+    micLow.frequency.setTargetAtTime(preset.lowHz,AC.currentTime,.04);
+    micLow.gain.setTargetAtTime(preset.lowDb,AC.currentTime,.04);
+  }
+  if(micBody){
+    micBody.frequency.setTargetAtTime(preset.bodyHz,AC.currentTime,.04);
+    micBody.gain.setTargetAtTime(preset.bodyDb,AC.currentTime,.04);
+    micBody.Q.setTargetAtTime(preset.bodyQ,AC.currentTime,.04);
+  }
+  if(micPresence){
+    micPresence.frequency.setTargetAtTime(preset.presHz,AC.currentTime,.04);
+    micPresence.gain.setTargetAtTime(preset.presDb,AC.currentTime,.04);
+    micPresence.Q.setTargetAtTime(preset.presQ,AC.currentTime,.04);
+  }
+  if(micWet)micWet.gain.setTargetAtTime(preset.wet,AC.currentTime,.08);
+  document.querySelectorAll('[data-voice-style]').forEach(button=>{
+    const selected=button.dataset.voiceStyle===style;
+    button.setAttribute('aria-pressed',String(selected));
+  });
+  const desc=$('#voiceStyleDesc');
+  if(desc)desc.textContent=preset.description;
+}
+
+$('#voiceStyleSwitch').addEventListener('click',e=>{
+  const button=e.target.closest('[data-voice-style]');
+  if(button)applyVoiceStyle(button.dataset.voiceStyle);
+});
+applyVoiceStyle(activeVoiceStyle);
+
 function buildMusic(d){
   const ac=ctx();try{musicSrc?.disconnect()}catch(_){}
   musicSrc=ac.createMediaStreamSource(new MediaStream(d.getAudioTracks()));
@@ -547,15 +630,13 @@ function buildMusic(d){
   musicSrc.connect(musicG);musicG.connect(musicDest);
   musicDest.stream.getAudioTracks()[0].contentHint='music';mix();
 }
-/* slider 0 = music only, 100 = voice only, middle = both at full volume; applies only while the talk button is held */
+/* Slider centre gives both music and voice 100%; the mic trim compensates for lower input level. */
 function mix(){
   const r=(+$('#mix').value)/100,vo=Math.min(1,2*r),mu=Math.min(1,2*(1-r));
   $('#mixv').textContent=`While talking: music ${Math.round(mu*100)}% · voice ${Math.round(vo*100)}% (mic boosted)`;
   if(!AC)return;
   const t=AC.currentTime;
   musicG?.gain.setTargetAtTime(talking?mu:1,t,.02);
-  // The microphone is commonly much quieter than captured desktop audio.
-  // Apply +12 dB trim after compression so equal slider levels sound comparable.
   micG?.gain.setTargetAtTime(talking?vo*MIC_BOOST:0,t,.02);
 }
 $('#mix').value=LS.mix??70;mix();
@@ -570,25 +651,62 @@ async function micOn(){
   micT=micS.getAudioTracks()[0];micT.enabled=false;
   const ac=ctx();
   micSrc=ac.createMediaStreamSource(micS);
+
+  // Voice chain: rumble filter -> preset EQ -> gentle dynamics control -> mic trim.
   micHP=ac.createBiquadFilter();
   micHP.type='highpass';
-  micHP.frequency.value=85;
+  micHP.frequency.value=80;
   micHP.Q.value=0.707;
+
+  micLow=ac.createBiquadFilter();
+  micLow.type='lowshelf';
+  micLow.frequency.value=140;
+  micLow.gain.value=1.5;
+
+  micBody=ac.createBiquadFilter();
+  micBody.type=' peaking'.trim();
+  micBody.frequency.value=280;
+  micBody.Q.value=.85;
+  micBody.gain.value=-1.5;
+
+  micPresence=ac.createBiquadFilter();
+  micPresence.type='peaking';
+  micPresence.frequency.value=3200;
+  micPresence.Q.value=.85;
+  micPresence.gain.value=2.5;
+
   micComp=ac.createDynamicsCompressor();
   micComp.threshold.value=-30;
   micComp.knee.value=12;
   micComp.ratio.value=4;
   micComp.attack.value=0.005;
   micComp.release.value=0.22;
+
   micG=ac.createGain();
   micG.gain.value=0;
   micDest=ac.createMediaStreamDestination();
-  // High-pass removes rumble; compression evens speech dynamics; +12 dB trim
-  // brings voice closer to the level of the captured music without hard clipping.
+
+  // Dry path stays full and direct; the Hall preset blends in a quiet convolved tail.
+  micDry=ac.createGain();
+  micDry.gain.value=.92;
+  micConvolver=ac.createConvolver();
+  micConvolver.normalize=true;
+  micConvolver.buffer=makeHallImpulse(ac);
+  micWet=ac.createGain();
+  micWet.gain.value=0;
+
   micSrc.connect(micHP);
-  micHP.connect(micComp);
+  micHP.connect(micLow);
+  micLow.connect(micBody);
+  micBody.connect(micPresence);
+  micPresence.connect(micComp);
   micComp.connect(micG);
-  micG.connect(micDest);
+  micG.connect(micDry);
+  micDry.connect(micDest);
+  micG.connect(micConvolver);
+  micConvolver.connect(micWet);
+  micWet.connect(micDest);
+  applyVoiceStyle(activeVoiceStyle);
   ptt.textContent='Hold to talk (or hold Space)';
   if(stream)Object.keys(conns).forEach(id=>call(id));else say('Talk button ready. Start sharing audio so guests can hear you.');
 }
