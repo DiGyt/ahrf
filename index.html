@@ -38,6 +38,8 @@ body.guest .ho,body.host .go{display:none}
 [hidden]{display:none!important}
 #msg{color:#ffd29e;min-height:1.4em}
 #msg:not(:empty){position:sticky;top:8px;z-index:9;background:var(--in);border-radius:8px;padding:8px 12px;box-shadow:0 4px 14px rgba(0,0,0,.4)}
+#spotify-debug-panel summary{color:var(--fg)}
+#spotify-debug-log{color:#f5eede} 
 </style></head>
 <body><main>
 <h1 aria-label="A.H.R.F."><span class="h-a" aria-hidden="true">&#x1F150;&#xFE0E;</span><span class="h-hr" aria-hidden="true">HR</span><span class="h-f" aria-hidden="true">F</span></h1>
@@ -73,6 +75,16 @@ body.guest .ho,body.host .go{display:none}
     <div class="row"><button id="skip" data-a="skip">Skip</button>
       <span class="ho row"><button class="g" data-a="pp">Play / pause</button><button class="g" data-a="start">Play next in queue</button></span></div>
     <div class="go" style="margin-top:10px"><audio id="au" controls autoplay playsinline></audio><audio id="mic" autoplay playsinline hidden></audio><small id="gst" style="margin-top:6px">Waiting for the host to share audio…</small><button class="g" data-a="reaudio" style="margin-top:6px">Reconnect audio</button></div></div>
+  <details class="card ho" id="spotify-debug-panel" open>
+    <summary style="cursor:pointer;font-weight:700">Spotify diagnostics &amp; command log</summary>
+    <pre id="spotify-debug-status" style="white-space:pre-wrap;overflow-wrap:anywhere;margin:.6em 0;font:12px/1.4 ui-monospace,monospace">Not checked yet.</pre>
+    <div class="row" style="margin-bottom:8px">
+      <button class="g" data-a="spdiag">Refresh Spotify status</button>
+      <button class="g" data-a="spcopy">Copy debug log</button>
+      <button class="g" data-a="spclear">Clear log</button>
+    </div>
+    <pre id="spotify-debug-log" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:300px;overflow:auto;background:var(--in);padding:10px;border-radius:8px;font:12px/1.4 ui-monospace,monospace">Spotify log is empty.</pre>
+  </details>
 
   <h2>Queue</h2><div class="card" id="queue"></div>
   <h2>Add songs</h2>
@@ -92,7 +104,7 @@ body.guest .ho,body.host .go{display:none}
 </main>
 <script>
 const $=s=>document.querySelector(s),LS=localStorage;
-const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const esc=s=>String(s??'').replace(/[&<>\"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const BASE=location.origin+location.pathname;
 const roomId=new URLSearchParams(location.hash.slice(1)).get('room');
 const isHost=!roomId;
@@ -112,22 +124,203 @@ async function login(){
   LS.cid=cid; const v=rnd(64); LS.ver=v;
   location=`https://accounts.spotify.com/authorize?`+new URLSearchParams({client_id:cid,response_type:'code',redirect_uri:BASE,scope:'user-read-playback-state user-modify-playback-state',code_challenge_method:'S256',code_challenge:await sha(v)});
 }
+/* ---------- Spotify API, active-device targeting and diagnostics ---------- */
+const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+const spotifyLogEntries=[];
+let spotifyCommandChain=Promise.resolve();
+function spotifyLog(level,event,data){
+  const entry={time:new Date().toLocaleTimeString(),level,event,data:data??null};
+  spotifyLogEntries.push(entry);
+  if(spotifyLogEntries.length>100)spotifyLogEntries.shift();
+  const fn=level==='error'?'error':level==='warn'?'warn':'log';
+  try{console[fn]('[A.H.R.F. Spotify]',entry)}catch(_){}
+  const el=$('#spotify-debug-log');
+  if(el)el.textContent=spotifyLogEntries.map(x=>{
+    let d='';try{d=x.data==null?'': ' '+JSON.stringify(x.data)}catch(_){d=' [unserializable]'}
+    return `${x.time} [${x.level.toUpperCase()}] ${x.event}${d}`;
+  }).join('\n')||'Spotify log is empty.';
+}
+function spotifyStatus(text){const el=$('#spotify-debug-status');if(el)el.textContent=text;}
+function spotifyErrorText(e){return `${e.message||e} (HTTP ${e.status||'network'})`;}
+
 async function tok(body){
+  spotifyLog('info','Refreshing Spotify access token');
   const r=await fetch('https://accounts.spotify.com/api/token',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({client_id:LS.cid,...body})});
   const j=await r.json(); if(!j.access_token)throw new Error(j.error_description||'Login failed');
   LS.at=j.access_token; LS.exp=Date.now()+j.expires_in*1000-60000; if(j.refresh_token)LS.rt=j.refresh_token;
+  spotifyLog('info','Spotify token refreshed',{expiresInSeconds:j.expires_in});
 }
 async function api(path,method='GET',body){
-  if(Date.now()>LS.exp)await tok({grant_type:'refresh_token',refresh_token:LS.rt});
-  const r=await fetch('https://api.spotify.com/v1'+path,{method,headers:{Authorization:'Bearer '+LS.at},body:body&&JSON.stringify(body)});
-  if(r.status==204||r.status==202)return{};
-  const j=await r.json().catch(()=>({})); if(!r.ok)throw new Error(j.error?.message||('Spotify error '+r.status)); return j;
+  if(!LS.at||Date.now()>Number(LS.exp||0)){
+    if(!LS.rt)throw new Error('Spotify session expired. Please log in again.');
+    await tok({grant_type:'refresh_token',refresh_token:LS.rt});
+  }
+  const headers={Authorization:'Bearer '+LS.at};
+  if(body!==undefined)headers['Content-Type']='application/json';
+  const started=performance.now();
+  spotifyLog('info','API request',{method,path,body:body===undefined?undefined:body});
+  let r;
+  try{
+    r=await fetch('https://api.spotify.com/v1'+path,{method,headers,body:body!==undefined?JSON.stringify(body):undefined});
+  }catch(e){
+    spotifyLog('error','API network failure',{method,path,message:e.message});
+    throw e;
+  }
+  const elapsed=Math.round(performance.now()-started);
+  const raw=(r.status===204||r.status===202)?'':await r.text();
+  let j={};try{j=raw?JSON.parse(raw):{}}catch(_){j={raw};}
+  const meta={method,path,status:r.status,elapsedMs:elapsed,body:j,
+    retryAfter:r.headers.get('Retry-After')||undefined,
+    requestId:r.headers.get('Spotify-Request-Id')||r.headers.get('x-spotify-request-id')||undefined};
+  spotifyLog(r.ok?'info':'error','API response',meta);
+  if(r.status===204||r.status===202)return{};
+  if(!r.ok){
+    const err=new Error(j.error?.message||j.message||('Spotify error '+r.status));
+    err.status=r.status;err.payload=j;err.path=path;throw err;
+  }
+  return j;
 }
 
+/* Resolve the exact device Spotify says is currently playing on. No transfer is
+   attempted: a missing device ID falls back to Spotify's documented active-device routing. */
+async function activeSpotifyTarget(){
+  let playback={};
+  try{playback=await api('/me/player');}
+  catch(e){spotifyLog('warn','Could not read current playback before command',{error:spotifyErrorText(e)});}
+  let d=playback?.device||null;
+  if(!d?.id){
+    try{
+      const r=await api('/me/player/devices');
+      d=(r.devices||[]).find(x=>x.is_active)||null;
+      if(d)spotifyLog('info','Active device found through devices endpoint',{name:d.name,id:d.id,type:d.type,restricted:d.is_restricted});
+    }catch(e){spotifyLog('warn','Device discovery failed; will let Spotify choose its active device',{error:spotifyErrorText(e)});}
+  }
+  if(d){
+    spotifyLog(d.is_restricted?'warn':'info','Playback target',{name:d.name,id:d.id||null,type:d.type||null,active:d.is_active,restricted:d.is_restricted,
+      disallows:playback?.actions?.disallows||null,skippingNextAllowed:playback?.actions?.disallows?.skipping_next===false});
+  }else{
+    spotifyLog('warn','Spotify did not return a device ID; using default active-device routing');
+  }
+  return {device:d,playback};
+}
+function addDeviceId(path,id){
+  if(!id)return path;
+  return path+(path.includes('?')?'&':'?')+'device_id='+encodeURIComponent(id);
+}
+async function spotifyCommand(path,method='POST',body){
+  const run=async()=>{
+    const {device,playback}=await activeSpotifyTarget();
+    let targetPath=addDeviceId(path,device?.id);
+    spotifyLog('info','Sending playback command',{method,path:targetPath,deviceName:device?.name||null,deviceId:device?.id||null,
+      currentTrack:playback?.item?.name||null,currentTrackId:playback?.item?.id||null,
+      isPlaying:playback?.is_playing??null,restricted:device?.is_restricted??null,
+      disallows:playback?.actions?.disallows||null});
+    try{
+      const result=await api(targetPath,method,body);
+      // A 204 means Spotify received the command, not necessarily that the player applied it.
+      await wait(700);
+      if(/\/me\/player\/(next|play|pause)(?:\?|$)/.test(path)){
+        try{
+          const after=await api('/me/player');
+          const check={command:path,beforeTrack:playback?.item?.name||null,beforeTrackId:playback?.item?.id||null,
+            beforePlaying:playback?.is_playing??null,afterTrack:after?.item?.name||null,afterTrackId:after?.item?.id||null,
+            afterPlaying:after?.is_playing??null,afterDevice:after?.device?.name||null,afterDeviceId:after?.device?.id||null};
+          const unchanged=path.endsWith('/next')&&check.beforeTrackId&&check.beforeTrackId===check.afterTrackId;
+          spotifyLog(unchanged?'warn':'info','Post-command playback verification',check);
+          if(unchanged)spotifyLog('warn','Spotify returned success for Skip, but the current track ID has not changed yet; check repeat mode and allow for player latency.',check);
+        }catch(checkError){spotifyLog('warn','Could not verify playback after command',{path,error:spotifyErrorText(checkError)});}
+      }
+      return result;
+    }catch(e){
+      // A stale device ID must not prevent Spotify from using its active-device default.
+      if(device?.id&&e.status===404){
+        spotifyLog('warn','Explicit device target returned 404; retrying with Spotify active-device routing',{deviceId:device.id,path});
+        return api(path,method,body);
+      }
+      spotifyLog('error','Playback command failed',{path:targetPath,method,error:spotifyErrorText(e),payload:e.payload||null});
+      throw e;
+    }
+  };
+  // Serialize state-changing calls. Spotify notes that player-command ordering is not guaranteed.
+  const task=spotifyCommandChain.then(run,run);
+  spotifyCommandChain=task.catch(()=>{});
+  return task;
+}
+
+async function verifySpotifyQueue(uri){
+  // Queue reads can lag a successful 204; retry briefly and log the actual result.
+  for(let i=0;i<5;i++){
+    await wait(350);
+    const q=await api('/me/player/queue');
+    const items=q.queue||[];
+    const found=items.some(t=>t.uri===uri);
+    spotifyLog(found?'info':'warn','Queue verification',{uri,found,queueLength:items.length,firstItems:items.slice(0,5).map(t=>({name:t.name,uri:t.uri}))});
+    if(found)return true;
+  }
+  return false;
+}
+async function queueSpotifyTrack(uri){
+  await spotifyCommand('/me/player/queue?uri='+encodeURIComponent(uri),'POST');
+  // A 204 means Spotify received the command. Verification is diagnostic and does not
+  // resubmit automatically, avoiding duplicate queue entries if the read model is delayed.
+  const visible=await verifySpotifyQueue(uri).catch(e=>{spotifyLog('warn','Queue verification read failed',{error:spotifyErrorText(e)});return false;});
+  if(!visible)spotifyLog('warn','Spotify accepted queue request but the track was not visible in GET /me/player/queue; check the device and command log',{uri});
+  return visible;
+}
+
+async function playSingleTrack(track){
+  // Preserve the original single-track request first. Some recent Spotify player
+  // clients acknowledge this with 204 but do not start it; detect that case below.
+  await spotifyCommand('/me/player/play','PUT',{uris:[track.uri]});
+  let after={};
+  try{after=await api('/me/player');}catch(e){spotifyLog('warn','Could not verify direct play result',{error:spotifyErrorText(e)});}
+  if(after?.item?.id===track.id&&after?.is_playing){
+    spotifyLog('info','Direct track playback verified',{track:track.name,trackId:track.id});
+    return;
+  }
+  spotifyLog('warn','Direct track play returned but target track is not reported as playing; trying album-context fallback',{
+    requestedTrack:track.name,requestedTrackId:track.id,reportedTrack:after?.item?.name||null,
+    reportedTrackId:after?.item?.id||null,isPlaying:after?.is_playing??null});
+  let albumUri=track.albumUri||'';
+  if(!albumUri){
+    try{const t=await api('/tracks/'+encodeURIComponent(track.id));albumUri=t.album?.uri||'';}
+    catch(e){spotifyLog('warn','Could not resolve track album for fallback',{track:track.name,error:spotifyErrorText(e)});}
+  }
+  if(!albumUri)throw new Error('Spotify accepted the play request but did not start the track, and its album URI could not be resolved. Check Spotify diagnostics.');
+  await spotifyCommand('/me/player/play','PUT',{context_uri:albumUri,offset:{uri:track.uri}});
+  const verified=await api('/me/player');
+  if(verified?.item?.id!==track.id||!verified?.is_playing){
+    spotifyLog('error','Album-context fallback was not verified',{requestedTrack:track.name,requestedTrackId:track.id,
+      reportedTrack:verified?.item?.name||null,reportedTrackId:verified?.item?.id||null,isPlaying:verified?.is_playing??null});
+    throw new Error('Spotify accepted both play requests but the requested track is not reported as playing. See Spotify diagnostics.');
+  }
+  spotifyLog('info','Album-context fallback playback verified',{track:track.name,trackId:track.id,albumUri});
+}
+
+async function refreshSpotifyDiagnostics(){
+  spotifyStatus('Checking Spotify playback, devices and queue…');
+  spotifyLog('info','Manual Spotify diagnostics started');
+  const results=await Promise.allSettled([
+    api('/me/player'),api('/me/player/devices'),api('/me/player/queue')
+  ]);
+  const p=results[0].status==='fulfilled'?results[0].value:{};
+  const d=results[1].status==='fulfilled'?results[1].value:{};
+  const q=results[2].status==='fulfilled'?results[2].value:{};
+  const summary={
+    playback:results[0].status==='fulfilled'?{track:p.item?.name||null,trackId:p.item?.id||null,isPlaying:p.is_playing??null,
+      progressMs:p.progress_ms??null,device:p.device?{name:p.device.name,id:p.device.id,type:p.device.type,active:p.device.is_active,restricted:p.device.is_restricted}:null,
+      disallows:p.actions?.disallows||null}:`ERROR: ${spotifyErrorText(results[0].reason)}`,
+    devices:results[1].status==='fulfilled'?(d.devices||[]).map(x=>({name:x.name,id:x.id,type:x.type,active:x.is_active,restricted:x.is_restricted})): `ERROR: ${spotifyErrorText(results[1].reason)}`,
+    queue:results[2].status==='fulfilled'?(q.queue||[]).slice(0,12).map(x=>({name:x.name,uri:x.uri})): `ERROR: ${spotifyErrorText(results[2].reason)}`
+  };
+  spotifyLog('info','Spotify diagnostics summary',summary);
+  spotifyStatus(JSON.stringify(summary,null,2));
+  return summary;
+}
 /* ---------- Host: state, rules, messages ---------- */
 const S={queue:[],cur:null,playing:false,votes:[],set:V.set};
 let hostName=LS.hname||'Host';
-const names={},conns={};let stream=null,sentFor=null,inSq=null; /* inSq = track we already put into Spotify's own queue */
+const names={},conns={};let stream=null,sentFor=null,inSq=null,queueSyncingFor=null,pollInFlight=false; /* inSq = track we already put into Spotify's own queue */
 /* A guest is identified by the name they joined with, so songs survive leaving and rejoining */
 const key=id=>id=='host'?'host':'g:'+names[id];
 const view=()=>({t:'state',queue:S.queue,cur:S.cur,playing:S.playing,votes:S.votes.length,set:S.set,audio:!!stream});
@@ -141,32 +334,65 @@ async function onMsg(id,m,reply){
   else if(m.t=='ice'){if(pcs[id])addIce(pcs[id],m.c)}
   else if(m.t=='search'){
     try{const r=await api('/search?type=track&limit=10&q='+encodeURIComponent(String(m.q).slice(0,100)));
-      reply({t:'res',r:r.tracks.items.map(x=>({uri:x.uri,name:x.name,artists:x.artists.map(a=>a.name).join(', '),img:x.album.images.slice(-1)[0]?.url||''}))})}
+      reply({t:'res',r:r.tracks.items.map(x=>({uri:x.uri,name:x.name,artists:x.artists.map(a=>a.name).join(', '),img:x.album.images.slice(-1)[0]?.url||'',albumUri:x.album.uri||''}))})}
     catch(e){reply({t:'err',m:e.message})}}
   else if(m.t=='add'){
     const t=m.track||{}; if(!/^spotify:track:\w+$/.test(t.uri))return;
     if(!host&&!s.canAdd)return reply({t:'err',m:'The host turned off adding songs.'});
     if(!host&&S.queue.filter(q=>q.by==key(id)).length>=s.maxPer)return reply({t:'err',m:`Only ${s.maxPer} song${s.maxPer==1?'':'s'} allowed in the queue per person. Wait until one has played, or remove one.`});
     if(S.queue.some(q=>q.uri==t.uri))return reply({t:'err',m:'That song is already queued.'});
-    S.queue.push({id:t.uri.slice(14),uri:t.uri,name:String(t.name).slice(0,120),artists:String(t.artists).slice(0,120),
+    S.queue.push({id:t.uri.slice(14),uri:t.uri,name:String(t.name).slice(0,120),artists:String(t.artists).slice(0,120),albumUri:String(t.albumUri||''),
       img:/^https:\/\/i\.scdn\.co\//.test(t.img)?t.img:'',by:key(id),who:host?hostName:names[id],ok:host||!s.approval});
     push()}
   else if(m.t=='rm'){const q=S.queue.find(q=>q.id==m.id);if(q&&(host||q.by==key(id))){S.queue=S.queue.filter(x=>x!=q);push()}}
   else if(m.t=='skip'){
     if(!S.votes.includes(key(id)))S.votes.push(key(id));
-    if(host||S.votes.length>=s.skip){S.votes=[];api('/me/player/next','POST').catch(e=>say(e.message))}
+    if(host||S.votes.length>=s.skip){S.votes=[];spotifyCommand('/me/player/next','POST').then(()=>{spotifyLog('info','Skip command acknowledged; refreshing playback');setTimeout(()=>poll(),900)}).catch(e=>warn('Spotify skip failed: '+e.message))}
     push()}
 }
 async function poll(){
-  try{const p=await api('/me/player'),it=p.item;
+  if(pollInFlight)return;
+  pollInFlight=true;
+  try{
+    const p=await api('/me/player'),it=p.item;
+    if(p.device){
+      spotifyLog('debug','Playback poll device',{name:p.device.name,id:p.device.id,active:p.device.is_active,restricted:p.device.is_restricted,
+        disallows:p.actions?.disallows||null});
+    }
     if(it){
-      if(S.cur?.id!=it.id){S.votes=[];if(inSq&&inSq==it.uri)inSq=null;const i=S.queue.findIndex(q=>q.id==it.id&&q.ok);if(i>=0)S.queue.splice(i,1)}
-      S.cur={id:it.id,name:it.name,artists:it.artists.map(a=>a.name).join(', '),img:it.album.images.slice(-1)[0]?.url||''};
+      if(S.cur?.id!=it.id){
+        spotifyLog('info','Current track changed',{from:S.cur?.id||null,to:it.id,name:it.name});
+        S.votes=[];
+        if(inSq&&inSq==it.uri)inSq=null;
+        const i=S.queue.findIndex(q=>q.id==it.id&&q.ok);
+        if(i>=0)S.queue.splice(i,1);
+      }
+      S.cur={id:it.id,uri:it.uri,name:it.name,artists:it.artists.map(a=>a.name).join(', '),img:it.album.images.slice(-1)[0]?.url||'',albumUri:it.album?.uri||''};
       S.playing=p.is_playing;
       const nx=S.queue.find(q=>q.ok);
-      if(nx&&sentFor!=it.id&&it.duration_ms-p.progress_ms<10000){sentFor=it.id;await api('/me/player/queue?uri='+encodeURIComponent(nx.uri),'POST');inSq=nx.uri}
-    }else{S.cur=null;S.playing=false}
-  }catch(e){}
+      if(nx&&sentFor!=it.id&&it.duration_ms-p.progress_ms<10000&&queueSyncingFor!==it.id){
+        queueSyncingFor=it.id;
+        try{
+          spotifyLog('info','Queue window reached; adding next approved track',{current:it.name,next:nx.name,uri:nx.uri,
+            remainingMs:it.duration_ms-p.progress_ms});
+          await queueSpotifyTrack(nx.uri);
+          // Mark sent after Spotify acknowledged the POST, not before.
+          inSq=nx.uri;
+          sentFor=it.id;
+        }finally{
+          if(queueSyncingFor===it.id)queueSyncingFor=null;
+        }
+      }
+    }else{
+      S.cur=null;
+      S.playing=false;
+    }
+  }catch(e){
+    spotifyLog('error','Playback poll failed',{error:spotifyErrorText(e),payload:e.payload||null});
+    if(e.status!==401)warn('Spotify status: '+e.message);
+  }finally{
+    pollInFlight=false;
+  }
   push();
 }
 
@@ -197,7 +423,11 @@ async function share(){
   const raw={echoCancellation:false,noiseSuppression:false,autoGainControl:false};
   let d;
   try{d=await navigator.mediaDevices.getDisplayMedia({video:true,audio:{...raw,systemAudio:'include'}})}
-  catch(e){return say('Could not start sharing: '+e.message)}
+  catch(e){spotifyLog('error','Screen capture start failed',{message:e.message});return say('Could not start sharing: '+e.message)}
+  const vt=d.getVideoTracks()[0],at=d.getAudioTracks()[0];
+  spotifyLog('info','Screen capture selected',{displaySurface:vt?.getSettings?.().displaySurface||null,
+    videoSettings:vt?.getSettings?.()||null,audioTrackCount:d.getAudioTracks().length,
+    audioSettings:at?.getSettings?.()||null,browser:navigator.userAgent});
   if(!d.getAudioTracks().length){
     const k=d.getVideoTracks()[0]?.getSettings().displaySurface;d.getTracks().forEach(t=>t.stop());
     return say(/Firefox/.test(navigator.userAgent)?'Firefox can’t share any sound from screens or tabs. Use Chrome or Edge on a computer.'
@@ -205,7 +435,9 @@ async function share(){
       :k=='browser'?'That tab has no audio to share. Tick “Also share tab audio”, or share the entire screen instead.'
       :'Single windows can’t carry audio. Share the entire screen and tick “Share system audio”.')}
   say('');stream=d;buildMusic(d);
-  d.getAudioTracks()[0].onended=()=>{stream=null;try{musicSrc.disconnect()}catch(_){}Object.values(pcs).forEach(p=>p.close());letSleep();$('#shst').textContent='Stopped';draw()};
+  d.getAudioTracks()[0].onended=()=>{spotifyLog('info','Shared audio track ended');stream=null;try{musicSrc.disconnect()}catch(_){}Object.values(pcs).forEach(p=>p.close());letSleep();$('#shst').textContent='Stopped';draw()};
+  // Capture selection should not change Spotify's active Connect target; record it immediately after sharing.
+  refreshSpotifyDiagnostics().catch(e=>spotifyLog('error','Post-capture Spotify diagnostics failed',{error:e.message}));
   keepAwake();meter(d);Object.keys(conns).forEach(id=>call(id));draw();
 }
 function meter(d){
@@ -319,7 +551,7 @@ document.addEventListener('click',async e=>{
   else if(a=='join')joinRoom();
   else if(a=='search')doSearch();
   else if(a=='add'){const r=R[b.dataset.i];r.added=true;drawRes();
-    if(!isHost){V={...V,queue:[...V.queue,{id:r.uri.slice(14),name:r.name,artists:r.artists,img:r.img,by:me,who:LS.gname||'Guest',ok:true,tmp:true}]};draw()}
+    if(!isHost){V={...V,queue:[...V.queue,{id:r.uri.slice(14),name:r.name,artists:r.artists,img:r.img,albumUri:r.albumUri||'',by:me,who:LS.gname||'Guest',ok:true,tmp:true}]};draw()}
     send({t:'add',track:r})}
   else if(a=='rm')send({t:'rm',id});
   else if(a=='skip')send({t:'skip'});
@@ -327,15 +559,30 @@ document.addEventListener('click',async e=>{
   else if(a=='newroom'){LS.room=rnd(12);location.reload()}
   else if(a=='share')share();
   else if(a=='reaudio')send({t:'hello',name:LS.gname||'Guest'});
-  else if(a=='pp')await api('/me/player/'+(S.playing?'pause':'play'),'PUT');
-  else if(a=='start'){const n=S.queue.find(q=>q.ok);if(!n)return say('No approved songs in the queue.');
-    if(S.cur){ /* use Spotify's queue + next, so the playlist/album keeps going afterwards */
-      if(inSq!=n.uri){await api('/me/player/queue?uri='+encodeURIComponent(n.uri),'POST');inSq=n.uri}
-      await api('/me/player/next','POST')}
-    else await api('/me/player/play','PUT',{uris:[n.uri]})}
+  else if(a=='pp'){await spotifyCommand('/me/player/'+(S.playing?'pause':'play'),'PUT');setTimeout(()=>poll(),700)}
+  else if(a=='start'){
+    const n=S.queue.find(q=>q.ok);
+    if(!n)return say('No approved songs in the queue.');
+    if(S.cur){
+      if(inSq!==n.uri){await queueSpotifyTrack(n.uri);inSq=n.uri;}
+      await spotifyCommand('/me/player/next','POST');
+      setTimeout(()=>poll(),900);
+    }else{
+      await playSingleTrack(n);
+      setTimeout(()=>poll(),1000);
+    }
+  }
+  else if(a=='spdiag')await refreshSpotifyDiagnostics();
+  else if(a=='spcopy'){
+    const txt=spotifyLogEntries.map(x=>`${x.time} [${x.level.toUpperCase()}] ${x.event} ${JSON.stringify(x.data??'')}`).join('\n');
+    await navigator.clipboard.writeText(txt);warn('Spotify debug log copied.');
+  }
+  else if(a=='spclear'){
+    spotifyLogEntries.length=0;const el=$('#spotify-debug-log');if(el)el.textContent='Spotify log is empty.';spotifyLog('info','Log cleared');
+  }
   else if(a=='ok'){const q=S.queue.find(q=>q.id==id);if(q){q.ok=true;push()}}
   else if(a=='kick'){const c=conns[id];try{c?.send({t:'kick'})}catch(_){}drop(id);setTimeout(()=>c?.close(),300);push()}
-  }catch(err){say(err.message)}
+  }catch(err){spotifyLog('error','UI action failed',{action:a,error:spotifyErrorText(err),payload:err.payload||null});warn(err.message)}
 });
 $('#hname').value=LS.hname||'';
 $('#hname').addEventListener('input',e=>{const v=e.target.value.trim().slice(0,20);LS.hname=v;hostName=v||'Host';S.queue.forEach(q=>{if(q.by=='host')q.who=hostName});push()});
@@ -384,6 +631,8 @@ ptt.addEventListener('pointerdown',e=>{e.preventDefault();if(!micT)return micOn(
 addEventListener('keydown',e=>{if(isHost&&micT&&e.code=='Space'&&!/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName)){e.preventDefault();if(!e.repeat)talk(true)}});
 addEventListener('keyup',e=>{if(isHost&&micT&&e.code=='Space'){e.preventDefault();talk(false)}});
 
+window.AHRFSpotifyDebug={refresh:refreshSpotifyDiagnostics,log:()=>spotifyLogEntries.slice(),command:(path,method='POST',body)=>spotifyCommand(path,method,body)};
+
 /* ---------- Boot ---------- */
 (async()=>{
   const code=new URLSearchParams(location.search).get('code');
@@ -394,6 +643,6 @@ addEventListener('keyup',e=>{if(isHost&&micT&&e.code=='Space'){e.preventDefault(
   $('#room').hidden=false;$('#inv').value=BASE+'#room='+LS.room;
   if(!navigator.mediaDevices?.getDisplayMedia){const sb=$('[data-a=share]');sb.disabled=true;sb.textContent='Screen sharing not supported on this device'}
   send=m=>onMsg('host',m,got);
-  startHost();draw();poll();setInterval(poll,2500);
+  startHost();draw();poll();setInterval(poll,2500);setTimeout(()=>refreshSpotifyDiagnostics().catch(e=>spotifyLog('error','Initial diagnostics failed',{error:e.message})),1200);
 })();
 </script></body></html>
