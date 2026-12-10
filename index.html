@@ -816,6 +816,11 @@ async function joinRoom(){
   const lock=await acquireGuestRoomLock();
   if(!lock){$('#join').hidden=false;$('#room').hidden=true;say('This room is already joined in another tab in this browser. Use that tab or close it first.');return;}
   say('Connecting…');
+  send=m=>{
+    const active=conn;
+    if(!active?.open)throw new Error('Room connection is not open yet.');
+    active.send(m);
+  };
   peer=new Peer(undefined,PEER_OPTS);bindGuestPeer(peer);
 }
 /* ---------- Guest: lock-screen media controls (stream only, no Spotify control) ----------
