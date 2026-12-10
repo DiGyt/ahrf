@@ -818,11 +818,45 @@ async function joinRoom(){
   peer=new Peer(undefined,PEER_OPTS);bindGuestPeer(peer);
   send=m=>{const c=conn;if(c&&c.open&&guestState==='connected'){try{c.send(m);return true;}catch(_){return false;}}return false;};
 }
-/* keep the stream going when the phone sleeps or another app grabs the audio */
-$('#au').addEventListener('pause',()=>{if(!isHost&&document.hidden)setTimeout(()=>{if(document.hidden)$('#au').play().catch(()=>{})},400)});
+/* ---------- Guest: lock-screen media controls (stream only, no Spotify control) ----------
+   Registering a Media Session while the <audio> element plays tells the phone this is real media
+   playback, so it shows lock-screen controls and keeps the audio alive in standby.
+   Play/pause here only affect THIS device's stream. Volume is the phone's own volume. */
+const AU=$('#au');
+let userPaused=false; /* true when the person paused (page or lock screen): never auto-resume then */
+const MS=(!isHost&&'mediaSession' in navigator)?navigator.mediaSession:null;
+function msState(){if(MS){try{MS.playbackState=AU.paused?'paused':'playing'}catch(_){}}}
+function msMeta(){
+  if(!MS||typeof MediaMetadata==='undefined')return;
+  const c=V.cur,k=c?c.id:'-';
+  if(msMeta.k===k)return;
+  msMeta.k=k;
+  try{
+    MS.metadata=new MediaMetadata({title:c?c.name:'A.H.R.F. live',artist:c?c.artists:'Live stream',album:'A.H.R.F.',
+      artwork:c&&c.img?[{src:c.img,sizes:'64x64',type:'image/jpeg'}]:[]});
+  }catch(_){}
+}
+if(MS){
+  const act=(a,f)=>{try{MS.setActionHandler(a,f)}catch(_){}};
+  act('play',()=>{userPaused=false;AU.play().catch(()=>{});});
+  act('pause',()=>{userPaused=true;AU.pause();});
+  act('stop',()=>{userPaused=true;AU.pause();});
+  ['previoustrack','nexttrack','seekbackward','seekforward','seekto'].forEach(a=>act(a,null));
+  msMeta();
+}
+AU.addEventListener('play',()=>{userPaused=false;msState();msMeta();});
+AU.addEventListener('playing',msState);
+/* keep the stream going when the phone sleeps or another app grabs the audio:
+   a pause that happens while the page is hidden and was not requested by the person is undone */
+AU.addEventListener('pause',()=>{
+  msState();
+  if(isHost)return;
+  if(!document.hidden){userPaused=true;return;}
+  if(!userPaused)setTimeout(()=>{if(document.hidden&&!userPaused&&AU.paused)AU.play().catch(()=>{})},400);
+});
 document.addEventListener('visibilitychange',()=>{
   if(isHost||document.visibilityState!=='visible')return;
-  const au=$('#au');if(au.srcObject&&au.paused)au.play().catch(()=>{});
+  const au=$('#au');if(au.srcObject&&au.paused&&!userPaused)au.play().catch(()=>{});
   // Do not send hello or rebuild audio just because the tab became visible.
   if((!conn||!conn.open)&&!kicked)scheduleGuestReconnect('Room connection unavailable.');
 });
@@ -917,7 +951,7 @@ async function rtc(m){
     const au=$('#au');
     const incoming=e.streams&&e.streams[0]?e.streams[0]:new MediaStream([e.track]);
     if(au.srcObject!==incoming)au.srcObject=incoming;
-    au.play().catch(()=>gs('Press ▶ to start the audio'));
+    if(!userPaused)au.play().catch(()=>gs('Press ▶ to start the audio'));
     startGuestStats(pc);
   };
   await pc.setRemoteDescription({type:'offer',sdp:m.sdp});
@@ -954,6 +988,7 @@ function drawOnline(){
 }
 function draw(){
   drawOnline();
+  msMeta();
   const c=V.cur;
   $('#now').innerHTML=c?`<div class="now"><img src="${esc(c.img)}" alt=""><div class="grow"><b>${esc(c.name)}</b><small>${esc(c.artists)}</small></div></div>`:'<small>Nothing playing yet.</small>';
   $('#skip').textContent=isHost?'Skip':`Vote to skip (${V.votes}/${V.set.skip})`;
