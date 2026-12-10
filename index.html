@@ -872,10 +872,9 @@ if(MS){
   const act=(a,f)=>{try{MS.setActionHandler(a,f)}catch(_){}};
   /* pause/stop only pause the stream; the silent element keeps running so the notification
      (and its play button) stays on the lock screen */
-  act('play',()=>{userPaused=false; startKeepAlive(); try{MS.playbackState='playing'}catch(_){} AU.play().then(()=>msState()).catch(()=>{try{MS.playbackState='paused'}catch(_){}});});
-  const pauseGuest=()=>{userPaused=true; AU.pause(); try{MS.playbackState='paused'}catch(_){}};
-  act('pause',pauseGuest);
-  act('stop',pauseGuest);
+  act('play',()=>{userPaused=false;AU.play().catch(()=>{});if(SIL&&SIL.paused)SIL.play().catch(()=>{});});
+  act('pause',()=>{userPaused=true;AU.pause();});
+  act('stop',()=>{userPaused=true;AU.pause();});
   ['previoustrack','nexttrack','seekbackward','seekforward','seekto'].forEach(a=>act(a,null));
   msMeta();
 }
