@@ -25,7 +25,7 @@ button:focus-visible,input:focus-visible{outline:3px solid #fff}
 .voice-style-switch{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-top:7px}
 .voice-style-switch button{padding:8px 5px;font-size:.88rem;min-width:0}
 .voice-style-switch button[aria-pressed="true"]{background:var(--ac);color:#2a1200}
- .online-card{padding:9px 12px}
+.online-card{padding:9px 12px}
 .online-heading{font-size:.72rem;color:var(--mut);font-weight:800;letter-spacing:.08em;text-transform:uppercase;margin-bottom:5px}
 .online-people{display:flex;align-items:center;flex-wrap:wrap;gap:6px 14px;min-height:20px}
 .online-person{display:inline-flex;align-items:center;gap:6px;max-width:100%;font-size:.9rem;line-height:1.25}
@@ -61,8 +61,9 @@ body.guest .ho,body.host .go{display:none}
 
 <section id="join" hidden>
   <b style="white-space:normal">You're invited</b>
-  <p>Pick a name, then join. Joining also starts the music on this device.</p>
+  <p>Your name will be shared with other guest screens. This website stores some settings and session data in this browser; your name is not sent to Spotify. Joining starts the music on this device.</p>
   <div class="row"><input id="name" placeholder="Your name" maxlength="20" style="flex:1"><button data-a="join">Join and listen</button></div>
+  <p><small style="white-space:normal">Listening on a smartphone in lock mode should be possible. If sound stops after ~2 minutes, try one of these options: 1. Listen via Firefox app on Android. 2. Set battery usage to “Unrestricted” while listening. 3. Keep screen on while listening.</small></p>
 </section>
 
 <div id="room" hidden>
@@ -70,7 +71,7 @@ body.guest .ho,body.host .go{display:none}
     <div class="row" style="margin-top:6px"><input id="inv" readonly style="flex:1"><button data-a="copy">Copy</button><button class="g" data-a="newroom">New room</button></div>
     <div class="row" style="margin-top:8px"><small style="flex:none">Your name</small><input id="hname" maxlength="20" placeholder="Host" style="flex:1"></div></div>
   <div class="card ho"><b style="white-space:normal">Audio for guests</b>
-    <p style="margin:.4em 0"><small style="white-space:normal">Use Chrome or Edge on a computer. Windows: Share → Entire screen → tick “Share system audio”. Mac: needs Chrome 141+ on macOS 14.2+. A single browser tab may give silence. The microphone is only used for the talk button, never for music.</small></p>
+    <p style="margin:.4em 0"><small style="white-space:normal">Use Chrome or Edge on a computer. Windows: Share → Entire screen → tick “Share system audio”. Mac: needs Chrome 141+ on macOS 14.2+. Sharing a Chrome/Edge tab with tab audio is better than sharing a window or screen with system audio, because with system audio, changes to your system volume will affect the guests’ listening volume.</small></p>
     <div class="row"><button data-a="share">Share screen or tab</button></div>
     <p id="shst" style="margin:.5em 0 0"></p>
     <button id="ptt" class="g" style="margin-top:10px;width:100%;padding:16px;touch-action:none;user-select:none">Enable talk button</button>
@@ -96,7 +97,7 @@ body.guest .ho,body.host .go{display:none}
   </div>
   <h2>Queue</h2><div class="card" id="queue"></div>
   <h2>Add songs</h2>
-  <div class="card"><div class="row"><input id="q" placeholder="Search Spotify" style="flex:1"><button data-a="search">Search</button></div><div id="res"></div></div>
+  <div class="card"><div class="row"><input id="q" placeholder="Search" style="flex:1"><button data-a="search">Search</button></div><div id="res"></div></div>
 
   <div class="ho">
     <h2>Rules</h2>
@@ -155,7 +156,6 @@ async function tok(body){
   const r=await fetch('https://accounts.spotify.com/api/token',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({client_id:LS.cid,...body})});
   const j=await r.json(); if(!j.access_token)throw new Error(j.error_description||'Login failed');
   LS.at=j.access_token; LS.exp=Date.now()+j.expires_in*1000-60000; if(j.refresh_token)LS.rt=j.refresh_token;
-  spotifyLog('info','Spotify token refreshed',{expiresInSeconds:j.expires_in});
 }
 async function api(path,method='GET',body){
   if(!LS.at||Date.now()>Number(LS.exp||0)){
@@ -817,7 +817,6 @@ async function joinRoom(){
   if(!lock){$('#join').hidden=false;$('#room').hidden=true;say('This room is already joined in another tab in this browser. Use that tab or close it first.');return;}
   say('Connecting…');
   peer=new Peer(undefined,PEER_OPTS);bindGuestPeer(peer);
-  send=m=>{const c=conn;if(c&&c.open&&guestState==='connected'){try{c.send(m);return true;}catch(_){return false;}}return false;};
 }
 /* ---------- Guest: lock-screen media controls (stream only, no Spotify control) ----------
    Registering a Media Session while the <audio> element plays tells the phone this is real media
@@ -837,8 +836,8 @@ function msMeta(){
       artwork:c&&c.img?[{src:c.img,sizes:'64x64',type:'image/jpeg'}]:[]});
   }catch(_){}
 }
-/* Chrome on Android only shows lock-screen controls (and treats the page as a live media app) for a
-   "controllable" media session. An <audio> playing a live MediaStream (our WebRTC stream) is never
+/* Chrome on Android only shows lock-screen controls (and treats the page as a controllable media
+   session) for a "controllable" media session. An <audio> playing a live MediaStream (our WebRTC stream) is never
    controllable, so a silent 10 s WAV loops in a second <audio> element next to it. That element is what
    gives us the notification; the actual stream still plays through #au. */
 let SIL=null;
@@ -851,7 +850,7 @@ function silentWavUrl(){
 }
 function lockStatus(e){
   const el=$('#lst');if(!el)return;
-  el.textContent=e&&e.name?'Lock-screen controls: could not start ('+e.name+')':SIL&&!SIL.paused?'Lock-screen controls: active ✓':'Lock-screen controls: not active';
+  el.textContent=e&&e.name?'Lock-screen controls: could not start ('+e.name+')':SIL&&!SIL.paused?'':'Lock-screen controls: not active';
 }
 function startKeepAlive(){
   if(isHost)return;
@@ -957,7 +956,7 @@ async function rtc(m){
   pc.onconnectionstatechange=()=>{
     if(pc!==gpc)return;
     const state=pc.connectionState;
-    gs(state==='connected'?'Live ✓':state==='failed'?'Audio connection failed. Recovering…':state==='disconnected'?'Audio interrupted at '+hm()+'…':'Connecting audio…');
+    gs(state==='connected'?'':state==='failed'?'Audio connection failed. Recovering…':state==='disconnected'?'Audio interrupted at '+hm()+'…':'Connecting audio…');
     if(state==='connected'){
       clearTimeout(guestAudioRecoveryTimer);guestAudioRecoveryTimer=null;
       startGuestStats(pc);
@@ -1026,7 +1025,7 @@ function draw(){
   if(!isHost&&!gpc)$('#gst').textContent=V.audio?'The host is sharing audio. Connecting…':'Waiting for the host to share audio…';
   $('#queue').innerHTML=V.queue.map(q=>`<div class="t"><img src="${esc(q.img)}" alt=""><div class="grow"><b>${esc(q.name)}</b><small>${esc(q.artists)}</small><small class="by">added by ${esc(q.who)}${q.by==me?' (you)':''}${q.ok?'':' · waiting for approval'}</small></div>`+
     (isHost&&!q.ok?`<button data-a="ok" data-id="${esc(q.id)}">Approve</button>`:'')+
-    (isHost||q.by==me?`<button class="g" data-a="rm" data-id="${esc(q.id)}">Remove</button>`:'')+`</div>`).join('')||'<small>The queue is empty. Search for a song above.</small>';
+    (isHost||q.by==me?`<button class="g" data-a="rm" data-id="${esc(q.id)}">Remove</button>`:'')+`</div>`).join('')||'<small>The queue is empty. Search for a song below.</small>';
   if(isHost)$('#guests').innerHTML=Object.keys(conns).map(id=>`<div class="t"><div class="grow">${esc(names[id]||'Joining…')}<small>${stream?'audio: '+(ast[id]||'connecting'):'no audio shared yet'}</small></div><button class="g" data-a="kick" data-id="${esc(id)}">Kick</button></div>`).join('')||'<small>Nobody has joined yet.</small>';
 }
 function doSearch(){const q=$('#q').value.trim();if(q)send({t:'search',q})}
@@ -1322,4 +1321,5 @@ window.addEventListener('beforeunload',()=>{
   send=m=>onMsg('host',m,got);
   startHost();draw();poll();setInterval(poll,2500);
 })();
-</script></body></html>
+</script></body>
+</html>
