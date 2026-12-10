@@ -89,7 +89,7 @@ body.guest .ho,body.host .go{display:none}
   <div class="card"><div id="now"></div>
     <div class="row"><button id="skip" data-a="skip">Skip</button>
       <span class="ho row"><button class="g" data-a="pp">Play / pause</button><button class="g" data-a="start">Play next in queue</button></span></div>
-    <div class="go" style="margin-top:10px"><audio id="au" controls autoplay playsinline></audio><small id="gst" style="margin-top:6px">Waiting for the host to share audio…</small><button class="g" data-a="reaudio" style="margin-top:6px">Reconnect audio</button></div></div>
+    <div class="go" style="margin-top:10px"><audio id="au" controls autoplay playsinline></audio><small id="gst" style="margin-top:6px">Waiting for the host to share audio…</small><small id="lst" style="margin-top:2px"></small><button class="g" data-a="reaudio" style="margin-top:6px">Reconnect audio</button></div></div>
   <div class="card go online-card" id="onlineCard" aria-label="People online">
     <div class="online-heading">Online</div>
     <div class="online-people" id="onlinePeople" aria-live="polite"></div>
@@ -810,6 +810,7 @@ function bindGuestPeer(p){
 }
 
 async function joinRoom(){
+  startKeepAlive(); /* must run inside the Join click (user gesture) */
   const name=$('#name').value.trim()||'Guest'; LS.gname=name; LS.clientId=LS.clientId||rnd(20); me='g:'+name;
   $('#join').hidden=true; $('#room').hidden=false; say('Checking this room…');
   const lock=await acquireGuestRoomLock();
@@ -836,9 +837,38 @@ function msMeta(){
       artwork:c&&c.img?[{src:c.img,sizes:'64x64',type:'image/jpeg'}]:[]});
   }catch(_){}
 }
+/* Chrome on Android only shows lock-screen controls (and treats the page as a live media app) for a
+   "controllable" media session. An <audio> playing a live MediaStream (our WebRTC stream) is never
+   controllable, so a silent 10 s WAV loops in a second <audio> element next to it. That element is what
+   gives us the notification; the actual stream still plays through #au. */
+let SIL=null;
+function silentWavUrl(){
+  const rate=8000,n=rate*10,buf=new ArrayBuffer(44+n*2),v=new DataView(buf);
+  const w=(o,s)=>{for(let i=0;i<s.length;i++)v.setUint8(o+i,s.charCodeAt(i));};
+  w(0,'RIFF');v.setUint32(4,36+n*2,true);w(8,'WAVE');w(12,'fmt ');v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,1,true);
+  v.setUint32(24,rate,true);v.setUint32(28,rate*2,true);v.setUint16(32,2,true);v.setUint16(34,16,true);w(36,'data');v.setUint32(40,n*2,true);
+  return URL.createObjectURL(new Blob([buf],{type:'audio/wav'}));
+}
+function lockStatus(e){
+  const el=$('#lst');if(!el)return;
+  el.textContent=e&&e.name?'Lock-screen controls: could not start ('+e.name+')':SIL&&!SIL.paused?'Lock-screen controls: active ✓':'Lock-screen controls: not active';
+}
+function startKeepAlive(){
+  if(isHost)return;
+  try{
+    if(!SIL){
+      SIL=document.createElement('audio');SIL.loop=true;SIL.hidden=true;SIL.setAttribute('playsinline','');
+      SIL.src=silentWavUrl();document.body.appendChild(SIL);
+      SIL.addEventListener('playing',lockStatus);SIL.addEventListener('pause',lockStatus);
+    }
+    SIL.play().then(()=>lockStatus()).catch(lockStatus);
+  }catch(e){lockStatus(e)}
+}
 if(MS){
   const act=(a,f)=>{try{MS.setActionHandler(a,f)}catch(_){}};
-  act('play',()=>{userPaused=false;AU.play().catch(()=>{});});
+  /* pause/stop only pause the stream; the silent element keeps running so the notification
+     (and its play button) stays on the lock screen */
+  act('play',()=>{userPaused=false;AU.play().catch(()=>{});if(SIL&&SIL.paused)SIL.play().catch(()=>{});});
   act('pause',()=>{userPaused=true;AU.pause();});
   act('stop',()=>{userPaused=true;AU.pause();});
   ['previoustrack','nexttrack','seekbackward','seekforward','seekto'].forEach(a=>act(a,null));
@@ -973,6 +1003,7 @@ function got(m){
   else if(m.t=='kick'||m.t=='replaced'){
     kicked=true;clearGuestTimers();stopGuestStats();clearTimeout(guestAudioRecoveryTimer);
     try{conn?.close()}catch(_){};gpc?.close();releaseGuestRoomLock();
+    try{SIL?.pause()}catch(_){}
     say(m.t==='kick'?'You were removed by the host.':'This guest session was replaced by another tab.');
   }
   else if(m.t=='err'){warn(m.m);V={...V,queue:V.queue.filter(q=>!q.tmp)};draw();R.forEach(r=>r.added=false);drawRes()}
