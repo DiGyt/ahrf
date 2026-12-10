@@ -119,9 +119,19 @@ const isHost=!roomId;
 const rnd=n=>[...crypto.getRandomValues(new Uint8Array(n))].map(b=>'abcdefghijkmnpqrstuvwxyz23456789'[b%32]).join('');
 const say=t=>{$('#msg').textContent=t||''};
 let wt;const warn=t=>{say(t);clearTimeout(wt);wt=setTimeout(()=>say(''),7000)};
-/* Audio robustness knobs: more buffer = fewer dropouts (e.g. over VPN) but more delay */
-const JITTER_MS=400,BITRATE=96000,BITRATE_LOW=64000;
-const JITTER_BUFFER_MIN=400,JITTER_BUFFER_MID=600,JITTER_BUFFER_MAX=800;
+/* Audio robustness knobs: more buffer = fewer dropouts (e.g. over VPN) but more delay.
+   The guest jitter buffer is fixed (no runtime changes, so no audible stretching). */
+const JITTER_MS=800,BITRATE=96000,BITRATE_LOW=64000;
+/* TURN relay: lets guests behind VPNs, mobile carriers and strict Wi-Fi connect.
+   The entry below is the public Open Relay test server: shared, rate-limited, fine for trying it out.
+   For regular use, replace it with your own credentials (e.g. a free Metered or Cloudflare TURN account),
+   ideally listing UDP 80/443 plus TCP and TLS on 443. */
+const TURN_SERVERS=[
+  {urls:['turn:openrelay.metered.ca:80','turn:openrelay.metered.ca:443','turn:openrelay.metered.ca:443?transport=tcp','turns:openrelay.metered.ca:443?transport=tcp'],username:'openrelayproject',credential:'openrelayproject'}
+];
+/* Used for the audio connections AND passed to PeerJS so the data channel can also fall back to TURN */
+const ICE={iceServers:[{urls:'stun:stun.l.google.com:19302'},...TURN_SERVERS]};
+const PEER_OPTS={config:ICE};
 let V={queue:[],cur:null,playing:false,votes:0,set:{canAdd:true,approval:false,maxPer:3,skip:2}};
 let R=[],peer,conn,me=isHost?'host':null,send;
 document.body.className=isHost?'host':'guest';
@@ -414,7 +424,7 @@ function letSleep(){try{wl&&wl.release()}catch(e){}wl=null}
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState=='visible'&&isHost&&stream)keepAwake()});
 
 /* ---------- Host: audio relay (WebRTC, signalled over the data channel) ---------- */
-const ICE={iceServers:[{urls:'stun:stun.l.google.com:19302'}]},pcs={},ast={},audioSenders={},audioCallLocks={},audioAdaptive={};
+const pcs={},ast={},audioSenders={},audioCallLocks={},audioAdaptive={};
 const flush=pc=>(pc._p||[]).splice(0).forEach(c=>pc.addIceCandidate(c).catch(()=>{}));
 const addIce=(pc,c)=>pc.remoteDescription?pc.addIceCandidate(c).catch(()=>{}):(pc._p=pc._p||[]).push(c);
 
@@ -606,11 +616,47 @@ function drop(id){
   delete clientIds[id];
   push();
 }
+
+/* Host signalling reconnect: if the connection to the PeerJS broker drops, existing guests keep
+   working, but new or blipped guests can't find the room until we re-register. Retry with backoff. */
+const hostReconnectDelays=[1000,2000,4000,8000,15000];
+let hostReconnectAttempts=0,hostReconnectTimer=null;
+function scheduleHostReconnect(reason='Room signalling lost.'){
+  if(hostReconnectTimer||!peer||peer.destroyed)return;
+  const base=hostReconnectDelays[Math.min(hostReconnectAttempts,hostReconnectDelays.length-1)];
+  hostReconnectAttempts++;
+  const delay=Math.round(base*(0.85+Math.random()*0.30));
+  say(reason+' Reconnecting in '+(delay/1000).toFixed(1)+'s…');
+  const p=peer;
+  hostReconnectTimer=setTimeout(()=>{
+    hostReconnectTimer=null;
+    if(peer!==p||p.destroyed||!p.disconnected)return;
+    try{p.reconnect();}catch(e){scheduleHostReconnect('Reconnect failed.');}
+  },delay);
+}
 function startHost(){
-  peer=new Peer('hj-'+LS.room);
-  peer.on('error',e=>{if(e.type=='unavailable-id'){say('Reconnecting room…');setTimeout(()=>{peer.destroy();startHost()},3000)}else say('Network problem: '+e.type)});
-  peer.on('open',()=>say(''));
-  peer.on('connection',c=>{
+  clearTimeout(hostReconnectTimer);hostReconnectTimer=null;
+  const p=peer=new Peer('hj-'+LS.room,PEER_OPTS);
+  p.on('error',e=>{
+    if(peer!==p)return;
+    if(e.type=='unavailable-id'){say('Reconnecting room…');setTimeout(()=>{p.destroy();startHost()},3000)}
+    else{
+      say('Network problem: '+e.type);
+      if(p.destroyed)setTimeout(()=>{if(peer===p)startHost()},3000);
+      else if(p.disconnected)scheduleHostReconnect('Network problem.');
+    }
+  });
+  p.on('open',()=>{
+    if(peer!==p)return;
+    hostReconnectAttempts=0;
+    clearTimeout(hostReconnectTimer);hostReconnectTimer=null;
+    say('');
+  });
+  p.on('disconnected',()=>{
+    if(peer!==p)return;
+    scheduleHostReconnect();
+  });
+  p.on('connection',c=>{
     const old=conns[c.peer];
     conns[c.peer]=c;
     if(old&&old!==c)old.close();
@@ -628,6 +674,12 @@ function startHost(){
     });
   });
 }
+/* When the network comes back, reconnect right away instead of waiting out the backoff */
+window.addEventListener('online',()=>{
+  if(!isHost||!peer||peer.destroyed||!peer.disconnected)return;
+  clearTimeout(hostReconnectTimer);hostReconnectTimer=null;
+  try{peer.reconnect();}catch(_){scheduleHostReconnect('Reconnect failed.');}
+});
 
 /* ---------- Guest: single-flight connection lifecycle ---------- */
 let kicked=false,guestState='idle',guestRetryTimer=null,guestOpenTimer=null,guestStableTimer=null;
@@ -751,7 +803,7 @@ function bindGuestPeer(p){
       conn=null;guestState='idle';
       guestRetryTimer=setTimeout(()=>{
         if(kicked)return;
-        const replacement=new Peer();peer=replacement;peerReconnectPending=false;bindGuestPeer(replacement);
+        const replacement=new Peer(undefined,PEER_OPTS);peer=replacement;peerReconnectPending=false;bindGuestPeer(replacement);
       },reconnectDelays[Math.min(reconnectAttempts++,reconnectDelays.length-1)]);
     }else if(!conn||!conn.open)scheduleGuestReconnect('Signalling error.');
   });
@@ -763,7 +815,7 @@ async function joinRoom(){
   const lock=await acquireGuestRoomLock();
   if(!lock){$('#join').hidden=false;$('#room').hidden=true;say('This room is already joined in another tab in this browser. Use that tab or close it first.');return;}
   say('Connecting…');
-  peer=new Peer();bindGuestPeer(peer);
+  peer=new Peer(undefined,PEER_OPTS);bindGuestPeer(peer);
   send=m=>{const c=conn;if(c&&c.open&&guestState==='connected'){try{c.send(m);return true;}catch(_){return false;}}return false;};
 }
 /* keep the stream going when the phone sleeps or another app grabs the audio */
@@ -775,31 +827,19 @@ document.addEventListener('visibilitychange',()=>{
   if((!conn||!conn.open)&&!kicked)scheduleGuestReconnect('Room connection unavailable.');
 });
 
-let gpc,guestStatsTimer=null,guestStatsPrevious=null,guestStatsBusyFor=null,guestStatsPc=null,guestJitterTarget=JITTER_MS;
+let gpc,guestStatsTimer=null,guestStatsPrevious=null,guestStatsBusyFor=null,guestStatsPc=null;
 const guestPendingIce={};
-let guestJitterBad=0,guestJitterGood=0,guestAudioRecoveryTimer=null;
+let guestAudioRecoveryTimer=null;
 function stopGuestStats(){
   if(guestStatsTimer){clearInterval(guestStatsTimer);guestStatsTimer=null;}
   guestStatsPrevious=null;guestStatsBusyFor=null;guestStatsPc=null;
 }
-function applyGuestJitterTarget(receiver,target){
-  const clamped=Math.max(JITTER_BUFFER_MIN,Math.min(JITTER_BUFFER_MAX,target));
-  if(clamped===guestJitterTarget&&receiver._ahrfJitterTarget===clamped)return;
-  guestJitterTarget=clamped;
-  receiver._ahrfJitterTarget=clamped;
-  try{receiver.jitterBufferTarget=clamped;}catch(_){}
+/* Fixed jitter buffer: set once when the track arrives and never changed afterwards,
+   so the decoder never has to stretch or squash audio mid-song. */
+function applyFixedJitterBuffer(receiver){
+  try{receiver.jitterBufferTarget=JITTER_MS;}catch(_){}
   // Older implementations expose playoutDelayHint in seconds.
-  try{if('playoutDelayHint' in receiver)receiver.playoutDelayHint=clamped/1000;}catch(_){}
-}
-function adaptGuestJitterBuffer(receiver,metrics){
-  const loss=metrics.lossPct,jitter=metrics.jitterMs,conceal=metrics.concealPct;
-  const bad=(Number.isFinite(loss)&&loss>0.02)||(Number.isFinite(jitter)&&jitter>40)||(Number.isFinite(conceal)&&conceal>0.015);
-  const good=(Number.isFinite(loss)&&loss<0.01)&&(!Number.isFinite(jitter)||jitter<25)&&(!Number.isFinite(conceal)||conceal<0.005);
-  if(bad){guestJitterBad++;guestJitterGood=0;}
-  else if(good){guestJitterGood++;guestJitterBad=0;}
-  else{guestJitterBad=0;guestJitterGood=0;}
-  if(guestJitterBad>=2){applyGuestJitterTarget(receiver,guestJitterTarget===JITTER_BUFFER_MIN?JITTER_BUFFER_MID:JITTER_BUFFER_MAX);guestJitterBad=0;}
-  else if(guestJitterGood>=8&&guestJitterTarget>JITTER_BUFFER_MIN){applyGuestJitterTarget(receiver,JITTER_BUFFER_MIN);guestJitterGood=0;}
+  try{if('playoutDelayHint' in receiver)receiver.playoutDelayHint=JITTER_MS/1000;}catch(_){}
 }
 async function collectAndSendGuestStats(pc){
   const sid=pc?._ahrfSid;
@@ -821,7 +861,6 @@ async function collectAndSendGuestStats(pc){
     guestStatsPrevious={packetsReceived:inbound.packetsReceived||0,packetsLost:inbound.packetsLost||0,
       concealedSamples:inbound.concealedSamples||0,totalSamplesReceived:inbound.totalSamplesReceived||0};
     const metrics={lossPct,jitterMs,concealPct};
-    adaptGuestJitterBuffer(pc._ahrfReceiver,metrics);
     send({t:'audio-stats',sid:pc._ahrfSid,metrics});
   }catch(_){}
   finally{if(guestStatsBusyFor===sid)guestStatsBusyFor=null;}
@@ -847,7 +886,6 @@ async function rtc(m){
   if(gpc&&gpc._ahrfSid===m.sid&&gpc.connectionState!=='failed'&&gpc.connectionState!=='closed')return;
   if(gpc){clearAudioPeerTimers(gpc);try{gpc.close()}catch(_){};}
   stopGuestStats();clearTimeout(guestAudioRecoveryTimer);guestAudioRecoveryTimer=null;
-  guestJitterTarget=JITTER_MS;guestJitterBad=0;guestJitterGood=0;
   const pc=gpc=new RTCPeerConnection(ICE);
   pc._ahrfSid=m.sid;
   pc.onicecandidate=e=>{if(e.candidate&&pc===gpc)send({t:'ice',sid:pc._ahrfSid,c:e.candidate.toJSON()});};
@@ -875,7 +913,7 @@ async function rtc(m){
   pc.ontrack=e=>{
     if(pc!==gpc)return;
     pc._ahrfReceiver=e.receiver;
-    try{applyGuestJitterTarget(e.receiver,JITTER_MS);}catch(_){}
+    applyFixedJitterBuffer(e.receiver);
     const au=$('#au');
     const incoming=e.streams&&e.streams[0]?e.streams[0]:new MediaStream([e.track]);
     if(au.srcObject!==incoming)au.srcObject=incoming;
@@ -968,12 +1006,13 @@ for(const [k,f] of [['s-add',x=>S.set.canAdd=x.checked],['s-appr',x=>S.set.appro
 /* ---------- Host: mixing (music + voice + radio moderator styles) ---------- */
 let AC=null,musicSrc,musicG,mixDest,mixMaster,mixLimiter;
 let micSrc,micHP,micLow,micBody,micPresence,micComp,micAnalyser,micAutoGain,micG;
-let micDry,micConvolver,micWet,micBus,micLimiter,talking=false;
+let micDry,micConvolver,micWet,micBus,talking=false;
 let micAgcTimer=null,micMeterData=null;
 const MIC_AGC_TARGET=.16;       // target post-compressor voice RMS, roughly -16 dBFS
 const MIC_AGC_MIN=1.5;           // always give the microphone some makeup gain
 const MIC_AGC_MAX=24;            // up to about +27.6 dB for quiet microphones
-const ctx=()=>{AC=AC||new AudioContext({latencyHint:'interactive'});if(AC.state==='suspended')AC.resume();return AC};
+/* 'playback' = larger audio buffers, more tolerant of a busy host computer (nothing is monitored locally) */
+const ctx=()=>{AC=AC||new AudioContext({latencyHint:'playback'});if(AC.state==='suspended')AC.resume();return AC};
 
 const VOICE_STYLES={
   studio:{
@@ -1047,9 +1086,11 @@ function ensureCombinedOutput(){
   const ac=ctx();
   if(!mixDest){
     mixDest=ac.createMediaStreamDestination();
-    mixMaster=ac.createGain();mixMaster.gain.value=.9;
+    /* Headroom: master at 0.7 (about -3 dB) with the limiter above it, so normal loud masters
+       stay clear of the limiter and only true peaks are caught (this is the only limiter in the chain). */
+    mixMaster=ac.createGain();mixMaster.gain.value=.7;
     mixLimiter=ac.createDynamicsCompressor();
-    mixLimiter.threshold.value=-2;mixLimiter.knee.value=0;mixLimiter.ratio.value=20;
+    mixLimiter.threshold.value=-1;mixLimiter.knee.value=0;mixLimiter.ratio.value=20;
     mixLimiter.attack.value=.003;mixLimiter.release.value=.12;
     mixMaster.connect(mixLimiter);mixLimiter.connect(mixDest);
     const track=mixDest.stream.getAudioTracks()[0];
@@ -1151,19 +1192,14 @@ async function micOn(){
   micG=ac.createGain();
   micG.gain.value=0;
 
-  // Dry and reverberant paths are recombined, then peak-limited before WebRTC.
+  // Dry and reverberant paths are recombined and go straight to the master bus,
+  // where the single master limiter catches peaks (no second limiter in series).
   micDry=ac.createGain();micDry.gain.value=.92;
   micConvolver=ac.createConvolver();
   micConvolver.normalize=true;
   micConvolver.buffer=makeHallImpulse(ac);
   micWet=ac.createGain();micWet.gain.value=0;
   micBus=ac.createGain();
-  micLimiter=ac.createDynamicsCompressor();
-  micLimiter.threshold.value=-2;
-  micLimiter.knee.value=0;
-  micLimiter.ratio.value=20;
-  micLimiter.attack.value=.003;
-  micLimiter.release.value=.12;
 
   micSrc.connect(micHP);
   micHP.connect(micLow);
@@ -1178,8 +1214,7 @@ async function micOn(){
   micG.connect(micConvolver);
   micConvolver.connect(micWet);
   micWet.connect(micBus);
-  micBus.connect(micLimiter);
-  micLimiter.connect(mixMaster);
+  micBus.connect(mixMaster);
 
   applyVoiceStyle(activeVoiceStyle);
   startMicAutoGain();
